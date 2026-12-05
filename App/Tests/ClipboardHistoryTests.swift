@@ -157,6 +157,13 @@ struct ClipboardHistoryTests {
         await merged.recordSelection(itemID: "meeting-1", query: "meeting")
         #expect(await base.selections == ["meeting-1|meeting"])
     }
+
+    @Test func adaptivePollingBacksOffWhenIdle() {
+        #expect(ClipboardHistory.pollInterval(unchangedPolls: 0) == 0.5)
+        #expect(ClipboardHistory.pollInterval(unchangedPolls: 11) == 0.5)
+        #expect(ClipboardHistory.pollInterval(unchangedPolls: 12) == 2.0)
+        #expect(ClipboardHistory.pollInterval(unchangedPolls: 24) == 4.0)
+    }
 }
 
 @Suite("MergedSearchService.merge")

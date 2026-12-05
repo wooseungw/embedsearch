@@ -62,7 +62,8 @@ struct SearchFoldersView: View {
             return true
         } isTargeted: { isDropTargeted = $0 }
         .task(id: TaskKey(state: engineState, folders: settings.searchFolders,
-                          defersCloud: runtime?.defersCloudFolders ?? false)) { await reload() }
+                          defersCloud: runtime?.defersCloudFolders ?? false,
+                          lowPower: runtime?.isLowPowerMode ?? false)) { await reload() }
         .alert(proposalTitle, isPresented: Binding(get: { proposal != nil }, set: { if !$0 { proposal = nil } }),
                presenting: proposal) { proposal in
             Button("추가") { add(proposal.folders) }
@@ -141,7 +142,7 @@ struct SearchFoldersView: View {
             LabeledContent("상태") {
                 Text(DisplayText.engineState(engineState)).foregroundStyle(.secondary)
             }
-            Text("폴더 안의 이미지·PDF가 추가되거나 바뀌거나 지워지면 몇 초 안에 자동으로 다시 색인합니다. 색인하는 동안에는 모델이 메모리에 올라오고(최대 약 3GB), 끝나면 내려갑니다. 구글 드라이브·iCloud Drive 같은 클라우드 폴더는 배터리로 쓰는 동안(저전력 모드 포함) 색인을 미뤘다가 전원을 연결하면 합니다. \"지금 동기화\"는 배터리에서도 바로 색인합니다.")
+            Text("폴더 안의 이미지·PDF가 추가되거나 바뀌거나 지워지면 자동으로 다시 색인합니다. 색인하는 동안에는 모델이 메모리에 올라오고(최대 약 3GB), 끝나면 내려갑니다. 구글 드라이브·iCloud Drive 같은 클라우드 폴더는 배터리로 쓰는 동안 색인을 미뤘다가 전원을 연결하면 하며, 저전력 모드에서는 모든 폴더 색인을 미룹니다. \"지금 동기화\"는 언제든 바로 색인합니다.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -298,6 +299,7 @@ struct SearchFoldersView: View {
         let state: EngineState
         let folders: [String]
         let defersCloud: Bool
+        let lowPower: Bool
     }
 }
 

@@ -124,8 +124,20 @@ final class ClipboardHistory {
     @ObservationIgnored private let pasteboard: NSPasteboard
     @ObservationIgnored private var lastChangeCount = 0
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var currentInterval: TimeInterval = 0.5
+    @ObservationIgnored private var unchangedPolls = 0
     @ObservationIgnored private var isPaused = false
-    @ObservationIgnored private var sleepObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
+
+    /// Adaptive polling intervals: fast right after a copy or app switch, backing off to 4 s while
+    /// idle so the CPU stays in deep sleep instead of waking 7,200 times/hour.
+    nonisolated static func pollInterval(unchangedPolls: Int) -> TimeInterval {
+        switch unchangedPolls {
+        case ..<12: return 0.5
+        case ..<24: return 2.0
+        default: return 4.0
+        }
+    }
 
     init(pasteboard: NSPasteboard = .general) {
         self.pasteboard = pasteboard
@@ -140,27 +152,32 @@ final class ClipboardHistory {
         guard !isRunning else { return }
         isRunning = true
         isPaused = false
+        unchangedPolls = 0
         lastChangeCount = pasteboard.changeCount
         capture()
-        installSleepObservers()
-        startTimer()
+        installWorkspaceObservers()
+        scheduleTimer(interval: Self.pollInterval(unchangedPolls: 0))
     }
 
     private func stop() {
         stopTimer()
-        removeSleepObservers()
+        removeWorkspaceObservers()
         isRunning = false
         isPaused = false
+        unchangedPolls = 0
         queue.removeAll()
     }
 
-    private func startTimer() {
-        guard timer == nil, isRunning, !isPaused else { return }
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+    private func scheduleTimer(interval: TimeInterval) {
+        guard isRunning, !isPaused else { return }
+        if timer != nil, currentInterval == interval { return }
+        stopTimer()
+        currentInterval = interval
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
         // Lets the system batch this wakeup with others.
-        timer.tolerance = 0.25
+        timer.tolerance = interval * 0.5
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -170,8 +187,8 @@ final class ClipboardHistory {
         timer = nil
     }
 
-    private func installSleepObservers() {
-        guard sleepObservers.isEmpty else { return }
+    private func installWorkspaceObservers() {
+        guard workspaceObservers.isEmpty else { return }
         let center = NSWorkspace.shared.notificationCenter
         let pauseNames: [Notification.Name] = [
             NSWorkspace.willSleepNotification,
@@ -184,7 +201,7 @@ final class ClipboardHistory {
             NSWorkspace.sessionDidBecomeActiveNotification,
         ]
         for name in pauseNames {
-            sleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.isRunning else { return }
                     self.isPaused = true
@@ -193,21 +210,36 @@ final class ClipboardHistory {
             })
         }
         for name in resumeNames {
-            sleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.isRunning else { return }
                     self.isPaused = false
-                    self.poll()
-                    self.startTimer()
+                    self.boostPolling()
                 }
             })
         }
+        // App switches often precede or follow a copy: check at once and briefly poll fast again.
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                                     object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isRunning, !self.isPaused else { return }
+                self.boostPolling()
+            }
+        })
     }
 
-    private func removeSleepObservers() {
+    private func removeWorkspaceObservers() {
         let center = NSWorkspace.shared.notificationCenter
-        for observer in sleepObservers { center.removeObserver(observer) }
-        sleepObservers.removeAll()
+        for observer in workspaceObservers { center.removeObserver(observer) }
+        workspaceObservers.removeAll()
+    }
+
+    /// Checks immediately and returns to the fast polling tier (app switch, wake, or panel open).
+    func boostPolling() {
+        guard isRunning else { return }
+        unchangedPolls = 0
+        poll()
+        scheduleTimer(interval: Self.pollInterval(unchangedPolls: 0))
     }
 
     /// Records the pasteboard if it changed since the last look.
@@ -217,10 +249,14 @@ final class ClipboardHistory {
         if changeCount == lastChangeCount {
             // Re-check permission so granting access in System Settings clears the warning at once.
             if isBlockedBySystem { capture() }
+            if unchangedPolls < 100 { unchangedPolls += 1 }
+            scheduleTimer(interval: Self.pollInterval(unchangedPolls: unchangedPolls))
             return
         }
         lastChangeCount = changeCount
+        unchangedPolls = 0
         capture()
+        scheduleTimer(interval: Self.pollInterval(unchangedPolls: 0))
     }
 
     private func capture() {

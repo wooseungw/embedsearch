@@ -104,6 +104,8 @@ final class LauncherPanelController: NSObject, NSWindowDelegate {
         panel.makeKey()
         panel.makeFirstResponder(searchField)
 
+        // Capture any copy made while clipboard polling was in its idle backoff tier.
+        clipboard?.boostPolling()
         if query.mode != mode {
             closePreview()
             fieldEditor.replaceAll(with: "")

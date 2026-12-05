@@ -1,3 +1,4 @@
+import EmbedMLX
 import Foundation
 import os
 import SearchCore
@@ -38,10 +39,12 @@ enum AppServices {
 
         let seconds = UserDefaults.standard.double(forKey: "modelIdleSeconds")
         let idle = seconds > 0 ? seconds : defaultModelIdleSeconds
-        modelDescription = "EmbeddingGemma 2 · MLX · 사용할 때만 로드 (전원 연결 시 패널을 열면 미리), \(durationText(idle)) 미사용 시 해제"
+        modelDescription = "EmbeddingGemma 2 · MLX (bf16) · 사용할 때만 로드 (전원 연결 시 패널을 열면 미리), \(durationText(idle)) 미사용 시 해제 (배터리 최대 1분)"
         let engine = SearchEngine(store: store, embedder: nil, sources: DefaultSources.all())
+        let config = MLXEmbedderConfiguration(precision: .bfloat16)
         let runtime = EngineRuntime(engine: engine, idleTimeout: .seconds(idle),
-                                    folders: folders.map { URL(filePath: $0, directoryHint: .isDirectory) })
+                                    folders: folders.map { URL(filePath: $0, directoryHint: .isDirectory) },
+                                    configuration: config)
         runtime.start()
         self.runtime = runtime
         return engine

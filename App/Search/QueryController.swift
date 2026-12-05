@@ -71,7 +71,7 @@ final class QueryController {
     let service: any SearchService
     /// The clipboard mode's search (`ClipboardSearchService`); nil: no clipboard mode.
     let clipboardService: (any SearchService)?
-    private let debounce: Duration
+    private let debounceProvider: @MainActor () -> Duration
     private let limit: Int
     @ObservationIgnored private nonisolated(unsafe) var instantTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var fullTask: Task<Void, Never>?
@@ -83,10 +83,12 @@ final class QueryController {
     @ObservationIgnored private var reportedLayout = (rows: 0, headers: 0)
 
     init(service: any SearchService, clipboardService: (any SearchService)? = nil,
-         debounce: Duration = .milliseconds(200), limit: Int = 50) {
+         debounce: Duration = .milliseconds(200),
+         debounceProvider: (@MainActor () -> Duration)? = nil,
+         limit: Int = 50) {
         self.service = service
         self.clipboardService = clipboardService
-        self.debounce = debounce
+        self.debounceProvider = debounceProvider ?? { debounce }
         self.limit = limit
     }
 
@@ -254,7 +256,7 @@ final class QueryController {
     }
 
     private func scheduleFullSearch(_ query: String) {
-        let debounce = debounce
+        let debounce = debounceProvider()
         let service = activeService
         fullTask = Task { [weak self] in
             do { try await Task.sleep(for: debounce) } catch { return }
