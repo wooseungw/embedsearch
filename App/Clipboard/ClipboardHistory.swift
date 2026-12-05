@@ -124,6 +124,8 @@ final class ClipboardHistory {
     @ObservationIgnored private let pasteboard: NSPasteboard
     @ObservationIgnored private var lastChangeCount = 0
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var isPaused = false
+    @ObservationIgnored private var sleepObservers: [NSObjectProtocol] = []
 
     init(pasteboard: NSPasteboard = .general) {
         self.pasteboard = pasteboard
@@ -137,8 +139,23 @@ final class ClipboardHistory {
     private func start() {
         guard !isRunning else { return }
         isRunning = true
+        isPaused = false
         lastChangeCount = pasteboard.changeCount
         capture()
+        installSleepObservers()
+        startTimer()
+    }
+
+    private func stop() {
+        stopTimer()
+        removeSleepObservers()
+        isRunning = false
+        isPaused = false
+        queue.removeAll()
+    }
+
+    private func startTimer() {
+        guard timer == nil, isRunning, !isPaused else { return }
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
@@ -148,18 +165,60 @@ final class ClipboardHistory {
         self.timer = timer
     }
 
-    private func stop() {
+    private func stopTimer() {
         timer?.invalidate()
         timer = nil
-        isRunning = false
-        queue.removeAll()
+    }
+
+    private func installSleepObservers() {
+        guard sleepObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        let pauseNames: [Notification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification,
+        ]
+        let resumeNames: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification,
+        ]
+        for name in pauseNames {
+            sleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning else { return }
+                    self.isPaused = true
+                    self.stopTimer()
+                }
+            })
+        }
+        for name in resumeNames {
+            sleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning else { return }
+                    self.isPaused = false
+                    self.poll()
+                    self.startTimer()
+                }
+            })
+        }
+    }
+
+    private func removeSleepObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in sleepObservers { center.removeObserver(observer) }
+        sleepObservers.removeAll()
     }
 
     /// Records the pasteboard if it changed since the last look.
     func poll() {
         guard isRunning else { return }
         let changeCount = pasteboard.changeCount
-        guard changeCount != lastChangeCount else { return }
+        if changeCount == lastChangeCount {
+            // Re-check permission so granting access in System Settings clears the warning at once.
+            if isBlockedBySystem { capture() }
+            return
+        }
         lastChangeCount = changeCount
         capture()
     }

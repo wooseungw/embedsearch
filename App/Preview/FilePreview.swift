@@ -202,7 +202,9 @@ final class PreviewPanel: NSPanel {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
                    backing: .buffered, defer: true)
         isFloatingPanel = true
-        level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 3)
+        // One level above LauncherPanel (+3) so the launcher's transparent bottom `shadowMargin`
+        // can never intercept clicks on the preview's header.
+        level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 4)
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
@@ -307,8 +309,12 @@ struct PDFPreview: NSViewRepresentable {
         view.highlightedSelections = highlights
         guard let target = document.page(at: page - 1) else { return }
         let first = highlights.first?.bounds(for: target)
+        let expectedGeneration = generation
+        let expectedDocument = document
+        let coordinator = context.coordinator
         // A view that has not been laid out at its size yet cannot scroll; go there after it has.
         Task { @MainActor in
+            guard coordinator.applied == expectedGeneration, view.document === expectedDocument else { return }
             view.layoutDocumentView()
             if let first {
                 view.go(to: first.insetBy(dx: -40, dy: -160), on: target)
