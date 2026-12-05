@@ -59,6 +59,27 @@ struct SearchEngineOptions: ParsableArguments {
     @Option(help: "Override RankingConfig.fileKeywordMaxItemNameScore.")
     var fileKeywordMaxItemNameScore: Double?
 
+    @Option(help: "Override RankingConfig.minSemanticZ.")
+    var minSemanticZ: Double?
+
+    @Option(help: "Override RankingConfig.semanticZWeight.")
+    var semanticZWeight: Double?
+
+    @Option(help: "Override RankingConfig.confidentSemanticZ.")
+    var confidentSemanticZ: Double?
+
+    @Option(help: "Override RankingConfig.minLexicalForSemanticRank.")
+    var minLexicalForSemanticRank: Double?
+
+    @Option(help: "Override RankingConfig.minSemanticZForWeakLexical.")
+    var minSemanticZForWeakLexical: Double?
+
+    @Option(help: "Override RankingConfig.minImageZ.")
+    var minImageZ: Double?
+
+    @Option(help: "Override RankingConfig.imageZSlope.")
+    var imageZSlope: Double?
+
     @Option(help: "opendataloader-pdf CLI JAR (default: vendor/opendataloader/opendataloader-pdf-cli.jar, from scripts/fetch-opendataloader.sh).")
     var odlJar = "vendor/opendataloader/opendataloader-pdf-cli.jar"
 
@@ -79,6 +100,13 @@ struct SearchEngineOptions: ParsableArguments {
         if let fileKeywordCandidates { config.fileKeywordCandidates = max(0, fileKeywordCandidates) }
         if let fileKeywordChunks { config.fileKeywordChunks = max(0, fileKeywordChunks) }
         if let fileKeywordMaxItemNameScore { config.fileKeywordMaxItemNameScore = fileKeywordMaxItemNameScore }
+        if let minSemanticZ { config.minSemanticZ = minSemanticZ }
+        if let semanticZWeight { config.semanticZWeight = semanticZWeight }
+        if let confidentSemanticZ { config.confidentSemanticZ = confidentSemanticZ }
+        if let minImageZ { config.minImageZ = minImageZ }
+        if let minSemanticZForWeakLexical { config.minSemanticZForWeakLexical = minSemanticZForWeakLexical }
+        if let minLexicalForSemanticRank { config.minLexicalForSemanticRank = minLexicalForSemanticRank }
+        if let imageZSlope { config.imageZSlope = imageZSlope }
         var embedder: (any TextEmbedder)?
         var configuration = MLXEmbedderConfiguration(modelID: modelID, dimensions: dimensions)
         if let cacheLimitMB {
@@ -160,6 +188,9 @@ struct IndexCommand: AsyncParsableCommand {
         if let error = stats.embeddingError { print("Embedding error: \(error)") }
         if !engineOptions.folders.isEmpty {
             print("Files: \(stats.filesIndexed) embedded (\(stats.fileErrors) without readable content, \(stats.pdfsStructured) PDFs read by opendataloader-pdf), \(stats.fileTextsRead) read again for their text, \(stats.fileChunks) chunks indexed, \(seconds(stats.fileSeconds))")
+            if stats.fileSeconds > 0 {
+                print("  time: PDF structure \(seconds(stats.pdfStructureSeconds)), reading \(seconds(stats.fileReadSeconds)), text embedding \(seconds(stats.fileTextEmbedSeconds)), image embedding \(seconds(stats.fileImageEmbedSeconds)), saving \(seconds(stats.fileSaveSeconds))")
+            }
             if let error = stats.imageEmbeddingError { print("  image embedding error: \(error)") }
             for f in await engine.fileIndexSummary().folders {
                 print("  \(f.path): \(f.images) images, \(f.documents) PDFs · indexed \(f.indexed) (\(f.failed) without content), pending \(f.pending) · \(f.chunks) chunks · \(kb(f.bytes)) stored, \(kb(f.estimatedBytes)) when done\(f.error.map { " · ERROR \($0)" } ?? "")")
@@ -217,7 +248,7 @@ struct SearchCommand: AsyncParsableCommand {
     @Option(help: "Run every line of this file as a query (one model load), printing the top results.")
     var batch: String?
 
-    @Option(help: "File search check: lines `query<TAB>part of the expected file name`; prints the expected file's rank.")
+    @Option(help: "File search check: lines `query<TAB>part of the expected file name` (`a|b`: either); prints the expected file's rank.")
     var expect: String?
 
     func run() async throws {
@@ -232,13 +263,15 @@ struct SearchCommand: AsyncParsableCommand {
             return
         }
         if let expect {
-            let lines = try String(contentsOfFile: expect, encoding: .utf8).split(separator: "\n")
+            let expanded = (expect as NSString).expandingTildeInPath
+            let lines = try String(contentsOfFile: expanded, encoding: .utf8).split(whereSeparator: \.isNewline)
                 .filter { !$0.hasPrefix("#") }.map { $0.split(separator: "\t", maxSplits: 1).map(String.init) }
                 .filter { $0.count == 2 }
             var reciprocal = 0.0, top1 = 0, top5 = 0
             for line in lines {
                 let results = try await engine.search(line[0], mode: mode, limit: 50)
-                let rank = results.firstIndex { $0.item.kind == .file && $0.item.title.contains(line[1]) }.map { $0 + 1 }
+                let wanted = line[1].split(separator: "|").map(String.init)
+                let rank = results.firstIndex { r in r.item.kind == .file && wanted.contains { r.item.title.contains($0) } }.map { $0 + 1 }
                 if let rank {
                     reciprocal += 1 / Double(rank)
                     if rank == 1 { top1 += 1 }
@@ -252,7 +285,8 @@ struct SearchCommand: AsyncParsableCommand {
             return
         }
         if let batch {
-            let queries = try String(contentsOfFile: batch, encoding: .utf8).split(separator: "\n")
+            let expanded = (batch as NSString).expandingTildeInPath
+            let queries = try String(contentsOfFile: expanded, encoding: .utf8).split(whereSeparator: \.isNewline)
                 .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
             for q in queries {
                 let results = try await engine.search(q, mode: mode, limit: limit)
@@ -292,6 +326,7 @@ struct SearchCommand: AsyncParsableCommand {
                 if let sr = b.semanticRank { parts.append(String(format: "sem #%d", sr)) }
                 if let kr = b.keywordRank { parts.append(String(format: "kw #%d cov %.2f", kr, b.keywordCoverage ?? 0)) }
                 if let c = b.cosine { parts.append(String(format: "cos %.3f", c)) }
+                if let z = b.semanticZ { parts.append(String(format: "z %.1f", z)) }
                 if b.frecencyBoost > 0 { parts.append(String(format: "usage +%.4f", b.frecencyBoost)) }
                 parts.append(String(format: "final %.5f", b.final))
                 parts.append("signals " + r.signals.map(\.rawValue).sorted().joined(separator: ","))

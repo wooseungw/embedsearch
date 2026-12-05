@@ -31,7 +31,8 @@ public struct ItemSyncSummary: Sendable, Equatable {
 /// vectors.
 ///
 /// Storage is kept small: vectors as float16 (half of float32; on the eval set every metric and
-/// every top-1 result stayed the same), 16 KB pages (a 3 KB vector BLOB filled a 4 KB page alone,
+/// every top-1 result stayed the same) and file chunk vectors, the bulk of them, at one byte per
+/// value (`Int8Vector`, half of float16 again, no metric changed), 16 KB pages (a 3 KB vector BLOB filled a 4 KB page alone,
 /// wasting a quarter of it), zlib-compressed item JSON, content hashes as 32-byte BLOBs, model keys
 /// as small integers, a WAL truncated to 1 MB, and incremental auto-vacuum so pruned vectors return
 /// their pages.
@@ -264,6 +265,33 @@ public final class IndexStore: Sendable {
                 UPDATE fileIndexed SET retryable = 1, partial = 1, retryAfter = 0
                 WHERE error IN ('image could not be embedded', 'text could not be embedded');
                 """)
+        }
+        // File chunk vectors float16 → `Int8Vector` (no model needed). Into a new table so the old
+        // one's pages are freed whole and incremental auto-vacuum gives them back (rewriting rows in
+        // place would leave every page half empty): the live index went 44 → ~29 MB.
+        m.registerMigration("v10-int8-chunks") { db in
+            try db.execute(sql: """
+                CREATE TABLE fileChunkInt8 (
+                    modelId INTEGER NOT NULL,
+                    fileHash NOT NULL,
+                    seq INTEGER NOT NULL,
+                    kind INTEGER NOT NULL,
+                    hub REAL NOT NULL,
+                    vector BLOB NOT NULL,
+                    page INTEGER,
+                    PRIMARY KEY (modelId, fileHash, seq)
+                ) WITHOUT ROWID;
+                """)
+            let insert = try db.makeStatement(sql: """
+                INSERT INTO fileChunkInt8 (modelId, fileHash, seq, kind, hub, vector, page) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """)
+            let rows = try Row.fetchCursor(db, sql: "SELECT modelId, fileHash, seq, kind, hub, vector, page FROM fileChunk")
+            while let row = try rows.next() {
+                let half: Data = row[5]
+                try insert.execute(arguments: [row[0], row[1], row[2], row[3], row[4],
+                                               Int8Vector.data(floats(float16: half)), row[6]])
+            }
+            try db.execute(sql: "DROP TABLE fileChunk; ALTER TABLE fileChunkInt8 RENAME TO fileChunk")
         }
         return m
     }
@@ -621,24 +649,34 @@ public final class IndexStore: Sendable {
         }
     }
 
-    /// Calls `body(hash, kind, hub, page, float16 bytes)` for every stored chunk of `hashes` that
-    /// holds `dimensions` values, in (hash, seq) order.
+    /// Calls `body(hash, kind, hub, page, bytes)` for every stored chunk of `hashes` that holds
+    /// `dimensions` values, in (hash, seq) order; `bytes` as `Int8Vector.data` writes them. A
+    /// float16 row (an older build writing to a database this one migrated) is converted on the
+    /// way, so its file still has its content rather than being skipped as already indexed.
     public func forEachFileChunk(hashes: Set<String>, modelKey: String, dimensions: Int,
                                  _ body: (String, ChunkKind, Float, Int?, UnsafeRawBufferPointer) -> Void) throws {
         guard !hashes.isEmpty else { return }
-        let byteCount = dimensions * MemoryLayout<UInt16>.size
+        let byteCount = Int8Vector.byteCount(dimensions: dimensions)
+        // At 4 dimensions both formats take 8 bytes; such rows are read as int8 (the migration
+        // converted every row, and only tests use so few dimensions).
+        let halfCount = dimensions * MemoryLayout<UInt16>.size
         try db.read { db in
             guard let model = try Self.modelID(db, modelKey, create: false) else { return }
             let rows = try Row.fetchCursor(db, sql: """
-                SELECT fileHash, kind, hub, vector, page FROM fileChunk WHERE modelId = ? AND length(vector) BETWEEN ? AND ?
-                """, arguments: [model, byteCount, byteCount + 1])
+                SELECT fileHash, kind, hub, vector, page FROM fileChunk WHERE modelId = ? AND length(vector) IN (?, ?)
+                """, arguments: [model, byteCount, halfCount])
             while let row = try rows.next() {
                 guard let hash = Self.hashString(row[0]), hashes.contains(hash) else { continue }
                 let kind = ChunkKind(rawValue: UInt8(clamping: row[1] as Int)) ?? .text
                 let hub: Double = row[2]
                 let page: Int? = row[4]
                 try row.withUnsafeData(atIndex: 3) { data in
-                    data?.withUnsafeBytes { body(hash, kind, Float(hub), page, $0) }
+                    guard let data else { return }
+                    if data.count == byteCount {
+                        data.withUnsafeBytes { body(hash, kind, Float(hub), page, $0) }
+                    } else {
+                        Int8Vector.data(Self.floats(float16: data)).withUnsafeBytes { body(hash, kind, Float(hub), page, $0) }
+                    }
                 }
             }
         }
@@ -669,7 +707,7 @@ public final class IndexStore: Sendable {
                 try clear.execute(arguments: [model, hash])
                 for (seq, chunk) in file.chunks.enumerated() {
                     try insert.execute(arguments: [model, hash, seq, Int(chunk.kind.rawValue), Double(chunk.hub),
-                                                   Self.float16Data(chunk.vector), chunk.page])
+                                                   Int8Vector.data(chunk.vector), chunk.page])
                 }
                 try mark.execute(arguments: [model, hash, file.record.chunks, file.record.partial, file.record.error,
                                              now.timeIntervalSince1970, file.record.retryable, file.record.retryCount,
@@ -729,14 +767,19 @@ public final class IndexStore: Sendable {
     @discardableResult
     private static func addTexts(_ db: Database, _ hashes: [DatabaseValue],
                                  _ rows: [[(seq: Int, page: Int?, tokens: String)]]) throws -> Int {
-        let mark = try db.cachedStatement(sql: "UPDATE fileIndexed SET hasText = 1 WHERE fileHash = ?")
+        let modelIDs = try Int64.fetchAll(db, sql: "SELECT id FROM model")
+        let mark = try db.cachedStatement(sql: "UPDATE fileIndexed SET hasText = 1 WHERE modelId = ? AND fileHash = ?")
         let insertRow = try db.cachedStatement(sql: "INSERT INTO fileText (fileHash, seq, page) VALUES (?, ?, ?)")
         // OR REPLACE: a reused id whose FTS row survived somehow replaces it instead of failing the save.
         let insertTokens = try db.cachedStatement(sql: "INSERT OR REPLACE INTO fileTextIndex (rowid, tokens) VALUES (?, ?)")
         var stored = 0
         for (hash, rows) in zip(hashes, rows) {
-            try mark.execute(arguments: [hash])
-            guard db.changesCount > 0 else { continue }
+            var matched = false
+            for modelID in modelIDs {
+                try mark.execute(arguments: [modelID, hash])
+                if db.changesCount > 0 { matched = true }
+            }
+            guard matched else { continue }
             for row in rows {
                 try insertRow.execute(arguments: [hash, row.seq, row.page])
                 try insertTokens.execute(arguments: [db.lastInsertedRowID, row.tokens])
@@ -767,8 +810,11 @@ public final class IndexStore: Sendable {
             try deleteTokens.execute(arguments: [id])
             try deleteRow.execute(arguments: [id])
         }
-        let unmark = try db.cachedStatement(sql: "UPDATE fileIndexed SET hasText = 0 WHERE fileHash = ?")
-        for hash in dropped { try unmark.execute(arguments: [hash]) }
+        let modelIDs = try Int64.fetchAll(db, sql: "SELECT id FROM model")
+        let unmark = try db.cachedStatement(sql: "UPDATE fileIndexed SET hasText = 0 WHERE modelId = ? AND fileHash = ?")
+        for hash in dropped {
+            for modelID in modelIDs { try unmark.execute(arguments: [modelID, hash]) }
+        }
         return dropped.count
     }
 
@@ -804,9 +850,14 @@ public final class IndexStore: Sendable {
         let values = Set(hashes.map(Self.hashValue))
         try db.write { db in
             _ = try Self.deleteTexts(db) { values.contains($0) }
-            for hash in values {
-                try db.execute(sql: "DELETE FROM fileChunk WHERE fileHash = ?", arguments: [hash])
-                try db.execute(sql: "DELETE FROM fileIndexed WHERE fileHash = ?", arguments: [hash])
+            let modelIDs = try Int64.fetchAll(db, sql: "SELECT id FROM model")
+            let deleteChunk = try db.cachedStatement(sql: "DELETE FROM fileChunk WHERE modelId = ? AND fileHash = ?")
+            let deleteIndexed = try db.cachedStatement(sql: "DELETE FROM fileIndexed WHERE modelId = ? AND fileHash = ?")
+            for modelID in modelIDs {
+                for hash in values {
+                    try deleteChunk.execute(arguments: [modelID, hash])
+                    try deleteIndexed.execute(arguments: [modelID, hash])
+                }
             }
         }
     }
@@ -866,49 +917,69 @@ public final class IndexStore: Sendable {
             .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }
         guard !phrases.isEmpty, chunks > 0 else { return [] }
         return try db.read { db in
-            guard let counts = try Row.fetchOne(db, sql: "SELECT COUNT(*), COUNT(DISTINCT fileHash) FROM fileText") else { return [] }
-            let n: Int = counts[0], files: Int = counts[1]
-            guard n > 0 else { return [] }
             let rows = try Row.fetchAll(db, sql: """
                 SELECT m.rowid, m.rank, t.fileHash, t.page
                 FROM (SELECT rowid, rank FROM fileTextIndex WHERE fileTextIndex MATCH ? ORDER BY rank LIMIT ?) m
                 JOIN fileText t ON t.id = m.rowid ORDER BY m.rank, m.rowid
                 """, arguments: [phrases.joined(separator: " OR "), chunks])
-            var best: [(row: Int64, hash: DatabaseValue, score: Double, page: Int?)] = []
-            var seenFiles = Set<DatabaseValue>()
-            for row in rows {
-                let hash: DatabaseValue = row[2]
-                if seenFiles.insert(hash).inserted { best.append((row[0], hash, -(row[1] as Double), row[3])) }
+            guard !rows.isEmpty else { return [] }
+            guard let counts = try Row.fetchOne(db, sql: "SELECT COUNT(*), COUNT(DISTINCT fileHash) FROM fileText") else { return [] }
+            let n: Int = counts[0], files: Int = counts[1]
+            guard n > 0 else { return [] }
+            // Keep every candidate chunk until coverage is computed so a short 1-word chunk with
+            // higher BM25 cannot shadow a body chunk of the same file that matches all query words.
+            let candidates: [(row: Int64, hash: DatabaseValue, score: Double, page: Int?)] = rows.map {
+                ($0[0], $0[2], -($0[1] as Double), $0[3])
             }
             var slot: [Int64: Int] = [:]
-            for (i, b) in best.enumerated() { slot[b.row] = i }
+            slot.reserveCapacity(candidates.count)
+            for (i, c) in candidates.enumerated() { slot[c.row] = i }
+            let rowIDList = candidates.map { String($0.row) }.joined(separator: ",")
             func idf(_ count: Int, of total: Int) -> Double {
                 log(1 + (Double(max(0, total - count)) + 0.5) / (Double(count) + 0.5))
             }
-            var present = [UInt32](repeating: 0, count: best.count)
+            var present = [UInt32](repeating: 0, count: candidates.count)
             var chunkIDF: [Double] = [], fileIDF: [Double] = []
             for (w, phrase) in phrases.enumerated() {
-                var df = 0
-                var inFiles = Set<DatabaseValue>()
-                let matches = try Row.fetchCursor(db, sql: """
-                    SELECT f.rowid, t.fileHash FROM fileTextIndex f JOIN fileText t ON t.id = f.rowid WHERE fileTextIndex MATCH ?
+                let stats = try Row.fetchOne(db, sql: """
+                    SELECT COUNT(*), COUNT(DISTINCT t.fileHash)
+                    FROM fileTextIndex f JOIN fileText t ON t.id = f.rowid
+                    WHERE fileTextIndex MATCH ?
                     """, arguments: [phrase])
-                while let row = try matches.next() {
-                    df += 1
-                    inFiles.insert(row[1])
-                    if let i = slot[row[0]] { present[i] |= 1 << w }
+                let df: Int = stats?[0] ?? 0
+                let fileDF: Int = stats?[1] ?? 0
+                if df > 0 {
+                    let hitRows = try Int64.fetchAll(db, sql: """
+                        SELECT rowid FROM fileTextIndex WHERE fileTextIndex MATCH ? AND rowid IN (\(rowIDList))
+                        """, arguments: [phrase])
+                    for rowID in hitRows {
+                        if let i = slot[rowID] { present[i] |= 1 << w }
+                    }
                 }
                 chunkIDF.append(idf(df, of: n))
-                fileIDF.append(idf(inFiles.count, of: files))
+                fileIDF.append(idf(fileDF, of: files))
             }
             let total = chunkIDF.reduce(0, +), unique = idf(1, of: files)
-            return best.enumerated().compactMap { i, b in
-                guard let hash = Self.hashString(b.hash) else { return nil }
+            // Deduplicate per fileHash: prefer strictly higher query coverage, then higher BM25
+            // (candidates are already in BM25 descending order).
+            var bestByFile: [DatabaseValue: (index: Int, match: KeywordMatch)] = [:]
+            var fileOrder: [DatabaseValue] = []
+            for (i, c) in candidates.enumerated() {
+                guard let hash = Self.hashString(c.hash) else { continue }
                 let has = phrases.indices.filter { present[i] & 1 << $0 != 0 }
                 let covered = has.reduce(0.0) { $0 + chunkIDF[$1] }, rare = has.reduce(0.0) { $0 + fileIDF[$1] }
-                return KeywordMatch(fileHash: hash, score: b.score, coverage: total > 0 ? covered / total : 0,
-                                    rarity: unique > 0 ? rare / unique : 0, page: b.page)
+                let match = KeywordMatch(fileHash: hash, score: c.score, coverage: total > 0 ? covered / total : 0,
+                                         rarity: unique > 0 ? rare / unique : 0, page: c.page)
+                if let existing = bestByFile[c.hash] {
+                    if match.coverage > existing.match.coverage + 1e-6 {
+                        bestByFile[c.hash] = (existing.index, match)
+                    }
+                } else {
+                    bestByFile[c.hash] = (fileOrder.count, match)
+                    fileOrder.append(c.hash)
+                }
             }
+            return fileOrder.compactMap { bestByFile[$0]?.match }
         }
     }
 
@@ -972,6 +1043,11 @@ public final class IndexStore: Sendable {
     /// embedded, so results do not depend on whether a vector came from the model or the cache.
     public static func storedPrecision(_ v: [Float]) -> [Float] {
         floats(float16: float16Data(v))
+    }
+
+    /// A file chunk vector as it reads back from the store (`Int8Vector`).
+    public static func chunkPrecision(_ v: [Float]) -> [Float] {
+        Int8Vector.storedPrecision(v)
     }
 
     // MARK: Usage and query memory

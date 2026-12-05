@@ -22,6 +22,8 @@ public struct FileIndexSummary: Sendable, Equatable {
         public var pendingSeconds = 0.0
         /// The folder could not be read at the last scan.
         public var error: String?
+        /// Its pending files wait until it is no longer deferred (`SearchEngine.setDeferredFileRoots`).
+        public var deferred = false
 
         public var files: Int { images + documents }
 
@@ -47,12 +49,14 @@ public struct FileIndexSummary: Sendable, Equatable {
 
     /// Sums `files` into `folders`. Pending files are estimated with the average chunk count of the
     /// indexed files of their type when there are enough, else with `FileIndexCost` defaults.
-    static func make(folders: [URL], files: [FileState], dimensions: Int, scanErrors: [String: String]) -> FileIndexSummary {
+    static func make(folders: [URL], files: [FileState], dimensions: Int, scanErrors: [String: String],
+                     deferredRoots: [URL] = []) -> FileIndexSummary {
         var byPath: [String: Folder] = [:]
         for folder in folders {
             let path = folder.path(percentEncoded: false)
             var entry = Folder(path: path)
             entry.error = scanErrors[path]
+            entry.deferred = FileScanner.folder(of: path.hasSuffix("/") ? path : path + "/", in: deferredRoots) != nil
             byPath[path] = entry
         }
         var chunkTotals = (image: 0, imageFiles: 0, document: 0, documentFiles: 0)
@@ -108,9 +112,9 @@ public struct FileIndexSummary: Sendable, Equatable {
 /// Storage and time costs of file search, measured indexing ~/Downloads (92 images, 220 PDFs:
 /// 2,388 chunks, +5.0 MB of database, 2.5 min) on an M3 Pro.
 public enum FileIndexCost {
-    /// A float16 vector plus its row (file hash, sequence, kind, hubness), on B-tree pages that run
-    /// about 3/4 full: ~2.1 KB at 768 dimensions.
-    public static func bytesPerChunk(dimensions: Int) -> Int { (dimensions * 2 + 64) * 4 / 3 }
+    /// An `Int8Vector` plus its row (file hash, sequence, kind, hubness), on B-tree pages that run
+    /// about 3/4 full: ~1.1 KB at 768 dimensions.
+    public static func bytesPerChunk(dimensions: Int) -> Int { (Int8Vector.byteCount(dimensions: dimensions) + 64) * 4 / 3 }
     /// The file's item row (compressed JSON) and its index record.
     public static let bytesPerFile = 400
     /// The picture plus recognized text in about 7 of 10 images.

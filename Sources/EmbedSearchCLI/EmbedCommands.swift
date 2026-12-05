@@ -66,10 +66,26 @@ struct EmbedCommand: AsyncParsableCommand {
     @Option(help: "Leading values to print per vector.")
     var head = 6
 
+    @Option(help: "Read the texts from this file instead, one per line (`#` lines and blanks skipped).")
+    var file: String?
+
+    @Option(help: "Write the vectors as a JSON array of arrays to this path (no per-vector printout).")
+    var out: String?
+
     @Argument(help: "Texts to embed.")
-    var texts: [String]
+    var texts: [String] = []
 
     func run() async throws {
+        guard file == nil || self.texts.isEmpty else { throw ValidationError("give texts or --file, not both") }
+        let texts = try file.map { path in
+            let expanded = (path as NSString).expandingTildeInPath
+            return try String(contentsOfFile: expanded, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+                .filter {
+                    let trimmed = $0.trimmingCharacters(in: .whitespaces)
+                    return !trimmed.isEmpty && !trimmed.hasPrefix("#")
+                }
+        } ?? self.texts
+        guard !texts.isEmpty else { throw ValidationError("nothing to embed") }
         let embedder = try await options.load()
         print("model: \(embedder.info.cacheKey)")
         let inputs: [EmbeddingInput] = texts.map {
@@ -79,6 +95,11 @@ struct EmbedCommand: AsyncParsableCommand {
         let vectors = try await embedder.embed(inputs)
         let elapsed = ContinuousClock.now - start
         print("embedded \(inputs.count) input(s) in \(format(elapsed))")
+        if let out {
+            let expanded = (out as NSString).expandingTildeInPath
+            try JSONEncoder().encode(vectors).write(to: URL(filePath: expanded))
+            return
+        }
         for (index, (input, vector)) in zip(inputs, vectors).enumerated() {
             let norm = vector.reduce(0) { $0 + Double($1) * Double($1) }.squareRoot()
             let values = vector.prefix(head).map { String(format: "%+.5f", $0) }.joined(separator: " ")

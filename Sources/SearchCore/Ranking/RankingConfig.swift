@@ -19,6 +19,31 @@ public struct RankingConfig: Sendable, Equatable, Codable {
     public var confidentLexicalScore: Double = 0.75
     /// Items found only by the embedding must reach this cosine to be shown.
     public var minSemanticCosine: Double = 0.35
+    /// …and stand out among all items: their cosine must be at least this many standard deviations
+    /// above the mean of the query's cosines to every item. EmbeddingGemma 2 puts any two texts at
+    /// cosine ~0.55–0.8, so no fixed cosine tells a match from noise ("회의록" reached 0.67 with
+    /// "로그인 이름 및 암호"); its standard score does: the expected item's median is 6.1 on
+    /// eval/queries.jsonl, while queries with no matching item top out at 2.4–4.9 (mostly below 4).
+    public var minSemanticZ: Double = 4.5
+    /// An item with a semantic match gains this much per standard deviation above `minSemanticZ`,
+    /// the item counterpart of `fileScoreWeight` × margin: without it a document that merely
+    /// mentions Bluetooth outranked the Bluetooth settings for "블루투스". Tuned 2026-11-30 on the
+    /// live index (~/Downloads + a Drive folder, 2,190 files): 0 → 0.006 took eval/queries.jsonl
+    /// (hybrid) 0.908 → 0.936 with the file, content and deep sets unchanged; 0.008 gained 0.003
+    /// more but put Ticket Viewer above the e-ticket for "비행기 티켓".
+    public var semanticZWeight: Double = 0.006
+    /// An item below `minSemanticZ` still gets its semantic rank when its name matches at least this
+    /// well (lexical score); weaker name matches are stray letters, not a match to back up.
+    public var minLexicalForSemanticRank: Double = 0.05
+    /// Hybrid results leave out an item matched only by a name match below `weakLexicalScore` whose
+    /// semantic standard score is below `minSemanticZForWeakLexical` (not initials queries, not
+    /// items used before): stray letters with no meaning in common.
+    public var weakLexicalScore: Double = 0.25
+    public var minSemanticZForWeakLexical: Double = 1.5
+    /// A setting whose semantic standard score reaches this keeps its rank among files
+    /// (`ResultSections`), like one whose name matches.
+    /// Bluetooth devices reach 5.5 for "블루투스", Wi‑Fi 6.0 for "와이파이".
+    public var confidentSemanticZ: Double = 5
     public var lexicalCandidates: Int = 50
     public var semanticCandidates: Int = 50
 
@@ -50,6 +75,16 @@ public struct RankingConfig: Sendable, Equatable, Codable {
     public var minFileScore: Double = 0.09
     public var hubWeight: Double = 1.0
     public var fileCandidates: Int = 30
+    /// Images score lower than text against any query (a text query is closer to text), so a
+    /// picture that clearly shows what was asked often stayed under `minFileScore` ("모자 쓴 여자":
+    /// 0.076, first among all files). An image chunk whose score stands out among the images —
+    /// at least `minImageZ` standard deviations above their mean for this query — counts as
+    /// `minFileScore` + `imageZSlope` × (z − `minImageZ`) when that is more. Queries with no
+    /// matching picture top out at z ≈ 2–4.9 over ~1,700 images; pictures that match reach 5–10.
+    /// Needs `minImageRowsForZ` images for the statistics to mean anything.
+    public var minImageZ: Double = 5.0
+    public var imageZSlope: Double = 0.01
+    public var minImageRowsForZ: Int = 50
 
     /// Keyword search over file text (`IndexStore.keywordMatches`): the `fileKeywordChunks` best
     /// chunks by bm25, each file's best one kept. A file is listed when that chunk covers at least
