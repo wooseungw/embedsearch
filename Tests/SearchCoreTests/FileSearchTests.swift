@@ -195,7 +195,11 @@ struct FolderWatcherTests {
         let folder = try TempFolder()
         defer { folder.cleanUp() }
         let changes = Counter()
-        let watcher = try #require(FolderWatcher(folders: [folder.url], latency: 0.2) { changes.increment() })
+        let changed = PathLog()
+        let watcher = try #require(FolderWatcher(folders: [folder.url], latency: 0.2) { paths in
+            changes.increment()
+            changed.append(paths)
+        })
         defer { watcher.stop() }
         try await Task.sleep(for: .milliseconds(300))
         try "x".write(to: folder.path("notes.txt"), atomically: false, encoding: .utf8)
@@ -204,6 +208,9 @@ struct FolderWatcherTests {
         try folder.writePNG("new.png")
         for _ in 0..<50 where changes.count == 0 { try await Task.sleep(for: .milliseconds(100)) }
         #expect(changes.count >= 1)
+        // The paths that mattered come along (real paths: /private/var for /var).
+        #expect(changed.paths.contains { $0.hasSuffix("/new.png") })
+        #expect(!changed.paths.contains { $0.hasSuffix("/notes.txt") })
     }
 
     @Test func classifiesEvents() {
@@ -222,6 +229,14 @@ struct FolderWatcherTests {
         #expect(!FolderWatcher.matters(path: "/a", flags: dir, roots: ["/a"]))
         #expect(FolderWatcher.matters(path: "/a", flags: FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged), roots: ["/a"]))
     }
+}
+
+/// Thread-safe log of the paths a watcher reported.
+final class PathLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: [String] = []
+    func append(_ paths: [String]) { lock.withLock { value += paths } }
+    var paths: [String] { lock.withLock { value } }
 }
 
 /// Thread-safe counter for callbacks.
@@ -268,7 +283,8 @@ struct ChunkIndexTests {
     }
 
     @Test func reservedAndShrunkCapacityFollowsTheRows() {
-        let d = 64
+        // 128 one-byte values a row: the removed third leaves more than `shrinkToFit`'s 64 KB spare.
+        let d = 128
         func vector(_ i: Int) -> [Float] {
             var v = [Float](repeating: 0, count: d)
             v[i % d] = 1
@@ -277,9 +293,9 @@ struct ChunkIndexTests {
         }
         /// What an array reserved for exactly `rows` rows holds (malloc rounds sizes up).
         func exactBytes(rows: Int) -> Int {
-            var probe: [UInt16] = []
+            var probe: [Int8] = []
             probe.reserveCapacity(rows * d)
-            return probe.capacity * MemoryLayout<UInt16>.size
+            return probe.capacity * MemoryLayout<Int8>.size
         }
         // Reserved up front: the rows fit without the arrays doubling.
         var reserved = ChunkIndex(dimensions: d)
@@ -321,7 +337,7 @@ struct ChunkIndexTests {
 
         var rows: [(String, ChunkKind, Float, [Float])] = []
         try store.forEachFileChunk(hashes: [a, b], modelKey: "m", dimensions: 4) { hash, kind, hub, _, bytes in
-            rows.append((hash, kind, hub, IndexStore.floats(float16: Data(bytes))))
+            rows.append((hash, kind, hub, Int8Vector.floats(Data(bytes))))
         }
         #expect(rows.map(\.1) == [.text, .ocr])
         #expect(rows.map(\.2) == [0.25, 0.5])
@@ -763,5 +779,210 @@ extension FileEngineTests {
         let found = try await engine.fullSearch("beach", limit: 50).filter { $0.item.kind == .file }
         #expect(found.count == 2)
         #expect(found.allSatisfy { ($0.breakdown.cosine ?? 0) > 0.99 })
+    }
+}
+
+/// Counts `loadItems` calls: one per refresh.
+final class CountingSource: ItemSource, @unchecked Sendable {
+    let name = "counting"
+    private let counter = Counter()
+    var loads: Int { counter.count }
+    func loadItems() async throws -> [SearchItem] {
+        counter.increment()
+        return fixtureItems
+    }
+}
+
+/// Files under a deferred root (the App's cloud folders on battery) are listed, so their names are
+/// searchable, but not read or embedded until the deferral ends or a refresh asks for them.
+extension FileEngineTests {
+    @Test func deferredFilesAreListedButReadOnlyOnceTheDeferralEnds() async throws {
+        let folder = try TempFolder()
+        defer { folder.cleanUp() }
+        try folder.writePDF("local/receipt.pdf", pages: ["Coffee receipt, americano and latte, total 9500 won"])
+        try folder.writePDF("cloud/ticket.pdf", pages: ["Train ticket from Seoul to Busan, KTX, seat 12A"])
+        let store = try IndexStore.inMemory(), embedder = FakeEmbedder()
+        let engine = await makeEngine(store, embedder, images: nil, folder: folder)
+        await engine.setDeferredFileRoots([folder.path("cloud")])
+
+        let first = await engine.refreshWithStats()
+        #expect(first.filesIndexed == 1)
+        #expect(first.filesDeferred == 1)
+        #expect(await engine.deferredFileCount == 1)
+        #expect(try await engine.fullSearch("ticket", limit: 5).contains { $0.item.title == "ticket.pdf" })
+        #expect(await engine.fileIndexSummary().folders.first?.pending == 1)
+        #expect(await engine.refreshWithStats().filesIndexed == 0)
+
+        await engine.setDeferredFileRoots([])
+        let lifted = await engine.refreshWithStats()
+        #expect(lifted.filesIndexed == 1)
+        #expect(lifted.filesDeferred == 0)
+        #expect(await engine.deferredFileCount == 0)
+        #expect(try await engine.fullSearch("train ticket busan", limit: 5).first?.item.title == "ticket.pdf")
+    }
+
+    @Test func anExplicitRefreshReadsDeferredFilesAndTheDeferralStays() async throws {
+        let folder = try TempFolder()
+        defer { folder.cleanUp() }
+        try folder.writePDF("cloud/ticket.pdf", pages: ["Train ticket from Seoul to Busan"])
+        let store = try IndexStore.inMemory(), embedder = FakeEmbedder()
+        let engine = await makeEngine(store, embedder, images: nil, folder: folder)
+        await engine.setDeferredFileRoots([folder.path("cloud")])
+        #expect(await engine.refreshWithStats().filesIndexed == 0)
+
+        let forced = await engine.refreshWithStats(includingDeferred: true)
+        #expect(forced.filesIndexed == 1 && forced.filesDeferred == 0)
+
+        try folder.writePDF("cloud/hotel.pdf", pages: ["Hotel booking in Jeju, two nights"])
+        let next = await engine.refreshWithStats()
+        #expect(next.filesIndexed == 0 && next.filesDeferred == 1)
+    }
+
+    @Test func aForcedRebuildIncludesDeferredFiles() async throws {
+        let folder = try TempFolder()
+        defer { folder.cleanUp() }
+        try folder.writePDF("cloud/ticket.pdf", pages: ["Train ticket from Seoul to Busan"])
+        let store = try IndexStore.inMemory(), embedder = FakeEmbedder()
+        let engine = await makeEngine(store, embedder, images: nil, folder: folder)
+        await engine.setDeferredFileRoots([folder.path("cloud")])
+        await engine.refresh()
+        try await engine.reindexFiles()
+        #expect(await engine.deferredFileCount == 0)
+        #expect(try store.fileIndexRecords(modelKey: embedder.info.cacheKey).count == 1)
+    }
+
+    /// A file indexed without its image keeps what it has while deferred instead of being dropped
+    /// from search to be redone.
+    @Test func aDeferredPartialFileKeepsItsChunksUntilTheDeferralEnds() async throws {
+        let folder = try TempFolder()
+        defer { folder.cleanUp() }
+        try folder.writePNG("cloud/photo.png")
+        try folder.writePDF("cloud/notes.pdf", pages: ["Meeting notes about the spring budget"])
+        let store = try IndexStore.inMemory(), embedder = FakeEmbedder()
+        let engine = await makeEngine(store, embedder, images: nil, folder: folder)
+        await engine.refresh()
+        #expect(try store.fileIndexRecords(modelKey: embedder.info.cacheKey).values.contains { $0.partial })
+
+        await engine.setDeferredFileRoots([folder.path("cloud")])
+        let images = FakeImageEmbedder(text: embedder, label: "mountain")
+        await engine.setImageEmbedder(images)
+        let deferred = await engine.refreshWithStats()
+        #expect(images.calls == 0)
+        #expect(deferred.filesIndexed == 0)
+        #expect(await engine.fileIndexSummary().folders.first?.pending == 0)
+        // Still work to do once on power: it counts, so plugging in syncs.
+        #expect(await engine.deferredFileCount == 1)
+        #expect(try await engine.fullSearch("spring budget meeting", limit: 5).first?.item.title == "notes.pdf")
+
+        await engine.setDeferredFileRoots([])
+        let lifted = await engine.refreshWithStats()
+        #expect(images.calls == 1)
+        #expect(lifted.filesIndexed == 1)
+    }
+
+    /// A retry that falls due while its file is deferred must not turn into a refresh every second.
+    @Test func aDeferredRetryDoesNotRefreshRepeatedly() async throws {
+        let folder = try TempFolder()
+        defer { folder.cleanUp() }
+        try folder.writePNG("cloud/retry.png")
+        let store = try IndexStore.inMemory(), text = FakeEmbedder(), source = CountingSource()
+        let engine = SearchEngine(store: store, embedder: text, sources: [source])
+        var extractor = FileContentExtractor()
+        extractor.recognizeText = false
+        await engine.setFileContentExtractor(extractor)
+        await engine.setFileFolders([folder.url])
+        let images = FakeImageEmbedder(text: text, label: "mountain", failFirst: 1)
+        await engine.setImageEmbedder(images)
+        await engine.setImageRetryInterval(.milliseconds(50))
+        await engine.setDeferredFileRoots([folder.path("cloud")])
+        await engine.refresh(includingDeferred: true)
+        #expect(images.calls == 1)
+        let loads = source.loads
+        try await Task.sleep(for: .seconds(3.5))
+        #expect(images.calls == 1)
+        #expect(source.loads <= loads + 1)
+    }
+
+    @Test func summaryMarksFoldersUnderADeferredRoot() {
+        let folders = [URL(filePath: "/Users/u/Library/CloudStorage/GoogleDrive-a/My Drive/", directoryHint: .isDirectory),
+                       URL(filePath: "/Users/u/Downloads/", directoryHint: .isDirectory)]
+        let summary = FileIndexSummary.make(folders: folders, files: [], dimensions: 768, scanErrors: [:],
+                                            deferredRoots: [URL(filePath: "/Users/u/Library/CloudStorage/", directoryHint: .isDirectory)])
+        #expect(summary.folders.map(\.deferred) == [true, false])
+    }
+}
+
+/// Runs the armed hook once, before the next call that embeds documents only.
+final class HookedEmbedder: TextEmbedder, @unchecked Sendable {
+    let base = FakeEmbedder()
+    var info: EmbeddingModelInfo { base.info }
+    private let lock = NSLock()
+    private var hook: (@Sendable () async -> Void)?
+
+    func arm(_ hook: @escaping @Sendable () async -> Void) { lock.withLock { self.hook = hook } }
+
+    func embed(_ inputs: [EmbeddingInput]) async throws -> [[Float]] {
+        let documents = inputs.allSatisfy { if case .document = $0 { true } else { false } }
+        let hook: (@Sendable () async -> Void)? = documents ? lock.withLock {
+            defer { self.hook = nil }
+            return self.hook
+        } : nil
+        await hook?()
+        return try await base.embed(inputs)
+    }
+}
+
+extension FileEngineTests {
+    /// Unplugging during an indexing run stops it at the next batch, not after the whole folder.
+    @Test func aDeferralSetDuringARunStopsItsRemainingBatches() async throws {
+        let folder = try TempFolder()
+        defer { folder.cleanUp() }
+        let store = try IndexStore.inMemory(), embedder = HookedEmbedder()
+        let engine = await makeEngine(store, embedder, images: nil, folder: folder)
+        await engine.refresh()  // item cards and hub probes: only file chunks are embedded next
+        for i in 0..<10 { try folder.writePDF("cloud/doc\(i).pdf", pages: ["Document number \(i) about topic \(i)"]) }
+        let cloud = folder.path("cloud")
+        embedder.arm { await engine.setDeferredFileRoots([cloud]) }
+        let stats = await engine.refreshWithStats()
+        // The first batch (8 files) was under way; the other 2 wait.
+        #expect(stats.filesIndexed == 8)
+        #expect(stats.filesDeferred == 2)
+        #expect(await engine.deferredFileCount == 2)
+    }
+}
+
+extension FileEngineTests {
+    /// Plugging in during a run (here: while a local file is embedded) runs it once more for the
+    /// files it left out, instead of leaving them until the next file event.
+    @Test func liftingTheDeferralDuringARunReadsTheFilesItLeftOut() async throws {
+        let folder = try TempFolder()
+        defer { folder.cleanUp() }
+        let store = try IndexStore.inMemory(), embedder = HookedEmbedder()
+        let engine = await makeEngine(store, embedder, images: nil, folder: folder)
+        let cloud = folder.path("cloud")
+        await engine.setDeferredFileRoots([cloud])
+        await engine.refresh()
+        try folder.writePDF("local/receipt.pdf", pages: ["Coffee receipt, americano and latte"])
+        try folder.writePDF("cloud/ticket.pdf", pages: ["Train ticket from Seoul to Busan"])
+        embedder.arm { await engine.setDeferredFileRoots([]) }
+        _ = await engine.refreshWithStats()
+        #expect(await engine.deferredFileCount == 0)
+        #expect(try store.fileIndexRecords(modelKey: embedder.info.cacheKey).count == 2)
+    }
+
+    /// Rebuilding one folder reads deferred files only when that folder is deferred.
+    @Test func rebuildingALocalFolderLeavesDeferredFilesWaiting() async throws {
+        let folder = try TempFolder()
+        defer { folder.cleanUp() }
+        try folder.writePDF("local/receipt.pdf", pages: ["Coffee receipt, americano and latte"])
+        try folder.writePDF("cloud/ticket.pdf", pages: ["Train ticket from Seoul to Busan"])
+        let store = try IndexStore.inMemory(), embedder = FakeEmbedder()
+        let engine = await makeEngine(store, embedder, images: nil, folder: folder)
+        await engine.setDeferredFileRoots([folder.path("cloud")])
+        await engine.refresh()
+        try await engine.reindexFiles(in: folder.path("local"))
+        #expect(await engine.deferredFileCount == 1)
+        try await engine.reindexFiles(in: folder.path("cloud"))
+        #expect(await engine.deferredFileCount == 0)
     }
 }

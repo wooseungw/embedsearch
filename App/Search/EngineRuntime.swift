@@ -1,6 +1,7 @@
 import EmbedCore
 import EmbedMLX
 import Foundation
+import Observation
 import os
 import SearchCore
 
@@ -17,8 +18,33 @@ import SearchCore
 /// File search: the images and PDFs in `folders` are indexed with the vision model (loaded only
 /// while there are files to index, released `visionIdleTimeout` after), and a `FolderWatcher`
 /// re-syncs the index whenever a file in them is added, changed or removed.
+///
+/// Cloud drive folders (`cloudRoots`) are indexed only on external power outside Low Power Mode
+/// (`PowerSource.allowsWorkAhead`): a drive brings files by the thousand and changes them as it
+/// syncs. Meanwhile their files are listed (found by name) but not read, their changes wait, and
+/// plugging in catches up. "지금 동기화" and "다시 색인" read them on any power.
 @MainActor
+@Observable
 final class EngineRuntime {
+    /// Where File Provider drives (Google Drive, Dropbox, OneDrive, MYBOX, …) and iCloud Drive keep
+    /// their files.
+    static let cloudRoots: [URL] = {
+        let library = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library", directoryHint: .isDirectory)
+        return [library.appending(path: "CloudStorage", directoryHint: .isDirectory),
+                library.appending(path: "Mobile Documents", directoryHint: .isDirectory)]
+    }()
+
+    /// Whether `folder` is in a cloud drive, also when reached through a link (`~/Google Drive`
+    /// links into `CloudStorage`).
+    static func isCloud(_ folder: URL) -> Bool {
+        let path = folder.resolvingSymlinksInPath().path(percentEncoded: false)
+        return FileScanner.folder(of: path.hasSuffix("/") ? path : path + "/", in: cloudRoots) != nil
+    }
+
+    /// What the engine defers: the cloud roots, plus the searched folders that lead into them
+    /// through a link (the engine matches files by the path as given).
+    private var deferredRoots: [URL] { Self.cloudRoots + folders.filter(Self.isCloud) }
+
     let engine: SearchEngine
     let idleTimeout: Duration
     /// The vision model only indexes files, so it goes soon after the last one.
@@ -26,11 +52,21 @@ final class EngineRuntime {
     private(set) var folders: [URL]
     private let configuration: MLXEmbedderConfiguration
     private let defaults: UserDefaults
-    private var embedder: OnDemandEmbedder?
-    private var imageEmbedder: OnDemandImageEmbedder?
-    private var startup: Task<Void, Never>?
-    private var watcher: FolderWatcher?
-    private var watchGeneration = 0
+    @ObservationIgnored private var embedder: OnDemandEmbedder?
+    @ObservationIgnored private var imageEmbedder: OnDemandImageEmbedder?
+    @ObservationIgnored private var startup: Task<Void, Never>?
+    @ObservationIgnored private var watcher: FolderWatcher?
+    @ObservationIgnored private var watchGeneration = 0
+    @ObservationIgnored private var powerObserver: PowerSource.Observer?
+    /// Cloud folders wait for power (see the type's comment).
+    private(set) var defersCloudFolders = false
+    /// An explicit sync/reindex that reads deferred cloud folders is currently running.
+    private(set) var isSyncingDeferred = false
+    @ObservationIgnored private var deferredSyncsInFlight = 0
+    /// A cloud folder changed while deferred: sync once on power.
+    @ObservationIgnored private var cloudChangesWaiting = false
+    /// Hands the deferral to the engine in the order it changed.
+    @ObservationIgnored private var deferralUpdate: Task<Void, Never>?
     /// How PDFs are read, for Settings.
     private(set) var pdfReaderDescription = "확인 중…"
     private let logger = Logger(subsystem: "com.seungwoo.embedsearch", category: "engine")
@@ -48,8 +84,10 @@ final class EngineRuntime {
 
     func start() {
         guard startup == nil else { return }
-        watch()
+        powerObserver = PowerSource.Observer { [weak self] in self?.powerChanged() }
+        powerChanged()
         startup = Task {
+            await deferralUpdate?.value
             do {
                 let days = defaults.integer(forKey: "searchHistoryRetentionDays")
                 try await engine.setHistoryPolicy(enabled: defaults.object(forKey: "searchHistoryEnabled") as? Bool ?? true,
@@ -65,6 +103,7 @@ final class EngineRuntime {
             }
             let start = ContinuousClock.now
             await engine.loadFromStore()
+            watch()
             let (items, vectors) = (await engine.itemCount, await engine.vectorCount)
             logger.info("warm start: \(items) items, \(vectors) cached vectors in \(ContinuousClock.now - start)")
             // Embeds new or changed items, which loads the model only if there are any.
@@ -98,18 +137,43 @@ final class EngineRuntime {
     func setFolders(_ folders: [URL]) async {
         self.folders = folders
         watch()
+        if defersCloudFolders {
+            enqueueDeferralUpdate(roots: deferredRoots, catchUp: false)
+        }
+        await deferralUpdate?.value
         await engine.setFileFolders(folders)
+        await deferralUpdate?.value
         await engine.refresh()
     }
 
-    /// Rescans everything now (the menu's and Settings' "다시 색인", and folder changes).
+    /// Rescans everything now, deferred cloud folders included (Settings' "지금 동기화").
     func syncNow() {
+        cloudChangesWaiting = false
         let engine = engine
-        Task { await engine.refresh() }
+        Task {
+            beginDeferredSync()
+            defer { endDeferredSync() }
+            await deferralUpdate?.value
+            await engine.refresh(includingDeferred: true)
+        }
     }
 
     func reindexFiles(in folder: URL? = nil) async throws {
+        let includesDeferred = folder.map(Self.isCloud) ?? true
+        if includesDeferred { beginDeferredSync() }
+        defer { if includesDeferred { endDeferredSync() } }
+        await deferralUpdate?.value
         try await engine.reindexFiles(in: folder)
+    }
+
+    private func beginDeferredSync() {
+        deferredSyncsInFlight += 1
+        isSyncingDeferred = true
+    }
+
+    private func endDeferredSync() {
+        deferredSyncsInFlight = max(0, deferredSyncsInFlight - 1)
+        isSyncingDeferred = deferredSyncsInFlight > 0
     }
 
     func fileSummary() async -> FileIndexSummary {
@@ -122,13 +186,12 @@ final class EngineRuntime {
         watcher?.stop()
         watcher = nil
         watchGeneration += 1
-        let generation = watchGeneration, folders = folders, engine = engine, logger = logger
+        let generation = watchGeneration, folders = folders
         guard !folders.isEmpty else { return }
         Task {
             let created = await Task.detached(priority: .utility) {
-                FolderWatcher(folders: folders, latency: 3) {
-                    logger.info("files changed; syncing")
-                    Task { await engine.refresh() }
+                FolderWatcher(folders: folders, latency: 3) { [weak self] paths in
+                    Task { @MainActor in self?.filesChanged(paths) }
                 }
             }.value
             guard generation == watchGeneration else {
@@ -136,6 +199,62 @@ final class EngineRuntime {
                 return
             }
             watcher = created
+        }
+    }
+
+    /// Images or PDFs changed at `paths` (real paths): sync, unless all of them are in cloud folders
+    /// that wait for power.
+    private func filesChanged(_ paths: [String]) {
+        powerChanged()
+        let allCloud = paths.allSatisfy { path in
+            FileScanner.folder(of: path, in: Self.cloudRoots) != nil
+                || FileScanner.folder(of: path.hasSuffix("/") ? path : path + "/", in: Self.cloudRoots) != nil
+        }
+        if defersCloudFolders, allCloud {
+            if !cloudChangesWaiting { logger.info("cloud folder changed on battery; syncing on power") }
+            cloudChangesWaiting = true
+            return
+        }
+        logger.info("files changed; syncing")
+        let engine = engine, pending = deferralUpdate
+        Task {
+            await pending?.value
+            await engine.refresh()
+        }
+    }
+
+    /// Defers cloud folders while `PowerSource.allowsWorkAhead` is false; when it turns true, syncs
+    /// once if a cloud folder changed meanwhile or has files left unread.
+    private func powerChanged() {
+        let defers = !PowerSource.allowsWorkAhead
+        guard defers != defersCloudFolders else { return }
+        defersCloudFolders = defers
+        logger.info("cloud folders \(defers ? "wait for power" : "index again", privacy: .public)")
+        let roots = defers ? deferredRoots : []
+        let catchUp = !defers && folders.contains(where: Self.isCloud)
+        enqueueDeferralUpdate(roots: roots, catchUp: catchUp)
+    }
+
+    /// Serializes every `setDeferredFileRoots` sent to the engine so power flips and folder changes
+    /// cannot overtake each other.
+    private func enqueueDeferralUpdate(roots: [URL], catchUp: Bool) {
+        let engine = engine, previous = deferralUpdate
+        deferralUpdate = Task {
+            await previous?.value
+            await engine.setDeferredFileRoots(roots)
+            guard catchUp, !defersCloudFolders else { return }
+            let waiting = cloudChangesWaiting
+            cloudChangesWaiting = false
+            let unread = await engine.deferredFileCount
+            guard !defersCloudFolders else {
+                if waiting { cloudChangesWaiting = true }
+                return
+            }
+            if waiting || unread > 0 {
+                logger.info("on power: indexing cloud folders")
+                // Not awaited: the next change must not wait for this indexing.
+                Task { await engine.refresh() }
+            }
         }
     }
 
@@ -148,12 +267,12 @@ final class EngineRuntime {
         if let embedder {
             let engine = engine, ahead = PowerSource.allowsWorkAhead, vision = imageEmbedder
             Task {
-                // Not while indexing or while the vision model is still there: that one (~0.9 GB)
-                // embeds the queries meanwhile (`OnDemandEmbedder.standIn`), so the text model
-                // would only sit next to it.
+                // Not while indexing or while the vision model is still loaded/loading: that one
+                // (~0.9 GB) embeds the queries meanwhile (`OnDemandEmbedder.standIn`), so the text
+                // model would only sit next to it.
                 let indexing = if case .indexing = await engine.currentState { true } else { false }
-                let visionLoaded = await vision?.isLoaded ?? false
-                if ahead, !indexing, !visionLoaded {
+                let visionBusy = await vision?.isLoadedOrLoading ?? false
+                if ahead, !indexing, !visionBusy {
                     await embedder.prepare()
                 } else {
                     await embedder.keepAlive()
@@ -219,6 +338,7 @@ final class EngineRuntime {
             let model = try await MLXImageEmbedder.load(configuration)
             logger.info("vision model loaded in \(ContinuousClock.now - start)")
             await self?.releaseTextModel()
+            if model.info != info { await self?.modelChanged(to: model.info, preloaded: nil) }
             return model
         }, didUnload: {
             MLXTextEmbedder.releaseCachedMemory()
@@ -244,7 +364,7 @@ final class EngineRuntime {
                 throw error
             }
             logger.info("model loaded on demand in \(ContinuousClock.now - start)")
-            if model.info != info { await self?.modelChanged(to: model) }
+            if model.info != info { await self?.modelChanged(to: model.info, preloaded: model) }
             return model
         }, didUnload: {
             MLXTextEmbedder.releaseCachedMemory()
@@ -254,10 +374,10 @@ final class EngineRuntime {
 
     /// A reload produced another vector space (the cached checkpoint was replaced): the old
     /// embedder rejects it, and the engine re-embeds everything with the new one.
-    private func modelChanged(to model: MLXTextEmbedder) {
-        logger.notice("embedding model changed to \(model.info.cacheKey, privacy: .public); re-indexing")
-        remember(model.info)
-        Task { await install(info: model.info, preloaded: model) }
+    private func modelChanged(to info: EmbeddingModelInfo, preloaded: MLXTextEmbedder?) {
+        logger.notice("embedding model changed to \(info.cacheKey, privacy: .public); re-indexing")
+        remember(info)
+        Task { await install(info: info, preloaded: preloaded) }
     }
 
     private func rememberedInfo() -> EmbeddingModelInfo? {

@@ -16,6 +16,7 @@ struct SearchFoldersView: View {
     @State private var removal: String?
     @State private var isEstimating = false
     @State private var isDropTargeted = false
+    @State private var reindexingFolders: Set<String> = []
     @State private var notice: String?
 
     /// Folders waiting for confirmation, with their estimates.
@@ -51,18 +52,23 @@ struct SearchFoldersView: View {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            let folders = urls.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            guard !isEstimating else { return false }
+            let folders = urls.filter { url in
+                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+                return values?.isDirectory == true && values?.isPackage != true
+            }
             guard !folders.isEmpty else { return false }
             propose(folders)
             return true
         } isTargeted: { isDropTargeted = $0 }
-        .task(id: TaskKey(state: engineState, folders: settings.searchFolders)) { await reload() }
+        .task(id: TaskKey(state: engineState, folders: settings.searchFolders,
+                          defersCloud: runtime?.defersCloudFolders ?? false)) { await reload() }
         .alert(proposalTitle, isPresented: Binding(get: { proposal != nil }, set: { if !$0 { proposal = nil } }),
                presenting: proposal) { proposal in
             Button("추가") { add(proposal.folders) }
             Button("취소", role: .cancel) {}
         } message: { proposal in
-            Text(Self.proposalMessage(proposal.estimates))
+            Text(Self.proposalMessage(proposal.estimates, waitsForPower: !PowerSource.allowsWorkAhead))
         }
         .confirmationDialog("이 폴더를 검색에서 뺄까요?", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
                             presenting: removal) { path in
@@ -87,6 +93,8 @@ struct SearchFoldersView: View {
             }
             ForEach(settings.searchFolders, id: \.self) { path in
                 FolderRow(path: path, entry: summary.folders.first { $0.path == Self.folderKey(path) },
+                          syncingDeferred: runtime?.isSyncingDeferred ?? false,
+                          isReindexing: reindexingFolders.contains(path),
                           onReindex: { reindex(path) }, onRemove: { removal = path })
             }
             HStack {
@@ -133,7 +141,7 @@ struct SearchFoldersView: View {
             LabeledContent("상태") {
                 Text(DisplayText.engineState(engineState)).foregroundStyle(.secondary)
             }
-            Text("폴더 안의 이미지·PDF가 추가되거나 바뀌거나 지워지면 몇 초 안에 자동으로 다시 색인합니다. 색인하는 동안에는 모델이 메모리에 올라오고(최대 약 3GB), 끝나면 내려갑니다.")
+            Text("폴더 안의 이미지·PDF가 추가되거나 바뀌거나 지워지면 몇 초 안에 자동으로 다시 색인합니다. 색인하는 동안에는 모델이 메모리에 올라오고(최대 약 3GB), 끝나면 내려갑니다. 구글 드라이브·iCloud Drive 같은 클라우드 폴더는 배터리로 쓰는 동안(저전력 모드 포함) 색인을 미뤘다가 전원을 연결하면 합니다. \"지금 동기화\"는 배터리에서도 바로 색인합니다.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -177,9 +185,10 @@ struct SearchFoldersView: View {
         panel.allowsMultipleSelection = true
         panel.prompt = "선택"
         panel.message = "이미지와 PDF를 검색할 폴더를 고르세요."
-        // As a sheet on the settings window, so it opens on that window's screen (a standalone
-        // open panel goes to the main display).
-        guard let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.title == "EmbedSearch 설정" }) else {
+        // As a sheet on the settings or onboarding window, so it opens on that window's screen (a
+        // standalone open panel goes to the main display).
+        let hostTitles: Set<String> = ["EmbedSearch 설정", "EmbedSearch 시작하기"]
+        guard let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible && hostTitles.contains($0.title) }) else {
             if panel.runModal() == .OK { propose(panel.urls) }
             return
         }
@@ -193,7 +202,8 @@ struct SearchFoldersView: View {
     /// Estimates `urls` (off the main thread: reading a protected folder can wait for the privacy
     /// prompt) and asks to confirm.
     private func propose(_ urls: [URL]) {
-        let chosen = urls.filter { FileScanner.folder(of: $0.path(percentEncoded: false) + "/", in: currentFolders) == nil }
+        let normalized = FileScanner.normalized(urls)
+        let chosen = normalized.filter { FileScanner.folder(of: $0.path(percentEncoded: false) + "/", in: currentFolders) == nil }
         notice = chosen.count < urls.count ? "이미 검색 중인 폴더(또는 그 안의 폴더)는 건너뛰었습니다." : nil
         guard !chosen.isEmpty else { return }
         isEstimating = true
@@ -218,8 +228,10 @@ struct SearchFoldersView: View {
     }
 
     private func reindex(_ path: String) {
-        guard let runtime else { return }
+        guard let runtime, !reindexingFolders.contains(path) else { return }
+        reindexingFolders.insert(path)
         Task {
+            defer { reindexingFolders.remove(path) }
             do {
                 try await runtime.reindexFiles(in: URL(filePath: path, directoryHint: .isDirectory))
                 await reload()
@@ -246,7 +258,7 @@ struct SearchFoldersView: View {
         return names.count == 1 ? "‘\(names[0])’ 폴더를 검색에 추가할까요?" : "폴더 \(names.count)개를 검색에 추가할까요?"
     }
 
-    static func proposalMessage(_ estimates: [FileIndexSummary.Folder]) -> String {
+    static func proposalMessage(_ estimates: [FileIndexSummary.Folder], waitsForPower: Bool = false) -> String {
         let images = estimates.reduce(0) { $0 + $1.images }
         let documents = estimates.reduce(0) { $0 + $1.documents }
         let totalBytes = estimates.reduce(0) { $0 + $1.estimatedBytes }
@@ -258,6 +270,10 @@ struct SearchFoldersView: View {
             lines.append("예상 추가 저장 공간: 약 \(bytes(totalBytes))")
             lines.append("처음 색인 예상 시간: 약 \(duration(seconds)) (그동안 모델 메모리 최대 약 3GB)")
             lines.append("이후에는 바뀐 파일만 다시 색인합니다.")
+        }
+        let cloud = estimates.contains { EngineRuntime.isCloud(URL(filePath: $0.path, directoryHint: .isDirectory)) }
+        if waitsForPower, cloud, images + documents > 0 {
+            lines.append("배터리로 쓰는 중이라 클라우드 폴더는 전원을 연결하면 색인합니다. 파일 이름 검색은 바로 됩니다.")
         }
         for estimate in estimates {
             if let error = estimate.error { lines.append("읽을 수 없음: \(error)") }
@@ -281,12 +297,16 @@ struct SearchFoldersView: View {
     private struct TaskKey: Equatable {
         let state: EngineState
         let folders: [String]
+        let defersCloud: Bool
     }
 }
 
 private struct FolderRow: View {
     let path: String
     let entry: FileIndexSummary.Folder?
+    /// An explicit sync/reindex that reads deferred folders is running ("지금 동기화" / "다시 색인").
+    let syncingDeferred: Bool
+    let isReindexing: Bool
     let onReindex: () -> Void
     let onRemove: () -> Void
 
@@ -309,15 +329,19 @@ private struct FolderRow: View {
             Spacer()
             Button(action: onReindex) { Image(systemName: "arrow.clockwise") }
                 .buttonStyle(.borderless)
+                .disabled(isReindexing)
                 .help("이 폴더를 처음부터 다시 색인")
+                .accessibilityLabel("다시 색인")
             Button(action: { NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: path)]) }) {
                 Image(systemName: "magnifyingglass.circle")
             }
             .buttonStyle(.borderless)
             .help("Finder에서 보기")
+            .accessibilityLabel("Finder에서 보기")
             Button(action: onRemove) { Image(systemName: "minus.circle") }
                 .buttonStyle(.borderless)
                 .help("검색에서 빼기")
+                .accessibilityLabel("검색에서 빼기")
         }
         .padding(.vertical, 2)
     }
@@ -330,6 +354,7 @@ private struct FolderRow: View {
             parts.append("파일 없음")
         } else if entry.pending > 0 {
             parts.append("색인 \(entry.indexed)/\(entry.files)")
+            if entry.deferred, !syncingDeferred { parts.append("전원 연결 시 색인") }
         } else {
             parts.append("동기화됨")
         }

@@ -1,23 +1,25 @@
 import CoreServices
 import Foundation
 
-/// Watches folders (recursively) with FSEvents and calls `onChange` once changes settle (FSEvents
-/// coalesces events over `latency`). Only events that can change what `FileScanner` lists count: an
-/// image or PDF, or a subfolder created, renamed or removed — not hidden items or the inside of
-/// packages (a Photos library, an app), which the scanner skips, nor `.DS_Store` or partial
-/// downloads. A watched folder that goes away shows up at the next scan.
+/// Watches folders (recursively) with FSEvents and calls `onChange` with the changed paths (real
+/// paths) once changes settle (FSEvents coalesces events over `latency`). Only events that can
+/// change what `FileScanner` lists count: an image or PDF, or a subfolder created, renamed or
+/// removed — not hidden items or the inside of packages (a Photos library, an app), which the
+/// scanner skips, nor `.DS_Store` or partial downloads. A watched folder that goes away shows up at
+/// the next scan.
 ///
 /// Creating one can block until the user answers the privacy prompt for a protected folder
 /// (Downloads, Documents, Desktop), so never create it on the main thread.
 public final class FolderWatcher: @unchecked Sendable {
-    private let onChange: @Sendable () -> Void
+    private let onChange: @Sendable ([String]) -> Void
     /// Watched folders as FSEvents reports them (real paths, no trailing slash).
     private let roots: Set<String>
     private let queue = DispatchQueue(label: "com.seungwoo.embedsearch.folder-watcher")
+    private let lock = NSLock()
     private var stream: FSEventStreamRef?
 
     /// Starts watching; nil when no stream could be created (e.g. no folders).
-    public init?(folders: [URL], latency: TimeInterval = 3, onChange: @escaping @Sendable () -> Void) {
+    public init?(folders: [URL], latency: TimeInterval = 3, onChange: @escaping @Sendable ([String]) -> Void) {
         self.onChange = onChange
         roots = Set(folders.map { url in
             let path = FileScanner.realPath(url.path(percentEncoded: false)) ?? url.path(percentEncoded: false)
@@ -42,22 +44,25 @@ public final class FolderWatcher: @unchecked Sendable {
     /// Stops the stream and waits out a callback already running, so none runs after this
     /// returns (the callback holds an unretained pointer to the watcher). Not from `onChange`.
     public func stop() {
-        guard let stream else { return }
-        FSEventStreamStop(stream)
-        FSEventStreamInvalidate(stream)
+        lock.lock()
+        let taken = stream
+        stream = nil
+        lock.unlock()
+        guard let taken else { return }
+        FSEventStreamStop(taken)
+        FSEventStreamInvalidate(taken)
         queue.sync {}
-        FSEventStreamRelease(stream)
-        self.stream = nil
+        FSEventStreamRelease(taken)
     }
 
     private static let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
         guard let info else { return }
         let watcher = Unmanaged<FolderWatcher>.fromOpaque(info).takeUnretainedValue()
         let paths = unsafeBitCast(paths, to: NSArray.self) as? [String] ?? []
-        for i in 0..<min(count, paths.count) where FolderWatcher.matters(path: paths[i], flags: flags[i], roots: watcher.roots) {
-            watcher.onChange()
-            return
-        }
+        let changed = (0..<min(count, paths.count)).filter {
+            FolderWatcher.matters(path: paths[$0], flags: flags[$0], roots: watcher.roots)
+        }.map { paths[$0] }
+        if !changed.isEmpty { watcher.onChange(changed) }
     }
 
     /// Package extensions whose contents the scanner does not enter.
@@ -69,9 +74,12 @@ public final class FolderWatcher: @unchecked Sendable {
 
     static func matters(path: String, flags: FSEventStreamEventFlags, roots: Set<String> = []) -> Bool {
         let has = { (flag: Int) in flags & FSEventStreamEventFlags(flag) != 0 }
-        if has(kFSEventStreamEventFlagRootChanged) || has(kFSEventStreamEventFlagMustScanSubDirs) { return true }
+        if has(kFSEventStreamEventFlagRootChanged) || has(kFSEventStreamEventFlagMustScanSubDirs)
+            || has(kFSEventStreamEventFlagMount) || has(kFSEventStreamEventFlagUnmount) { return true }
         // What the scanner skips: hidden items and anything inside a package.
-        let root = roots.first { path.hasPrefix($0 + "/") }
+        let root = roots.filter {
+            $0 == "/" ? path.hasPrefix("/") : path.hasPrefix($0 + "/")
+        }.max { $0.count < $1.count }
         let relative = root.map { path.dropFirst($0.count) } ?? Substring(path)
         for component in relative.split(separator: "/") {
             if component.hasPrefix(".") { return false }
