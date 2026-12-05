@@ -985,4 +985,28 @@ extension FileEngineTests {
         try await engine.reindexFiles(in: folder.path("cloud"))
         #expect(await engine.deferredFileCount == 0)
     }
+
+    /// Hubness probe vectors are persisted in SQLite so a cold restart that indexes a new file does
+    /// not re-embed all 36 probes.
+    @Test func hubProbesAreCachedAcrossColdRestarts() async throws {
+        let folder = try TempFolder()
+        defer { folder.cleanUp() }
+        try folder.writePDF("a.pdf", pages: ["First document about architecture and caching"])
+        let store = try IndexStore.inMemory()
+
+        let embedder1 = FakeEmbedder()
+        let engine1 = await makeEngine(store, embedder1, images: nil, folder: folder)
+        await engine1.refresh()
+        #expect(embedder1.calls >= 2) // item cards + hub probes + file chunk
+
+        // Add one new PDF and start a brand-new engine over the same store.
+        try folder.writePDF("b.pdf", pages: ["Second document about battery savings and efficiency"])
+        let embedder2 = FakeEmbedder()
+        let engine2 = await makeEngine(store, embedder2, images: nil, folder: folder)
+        await engine2.loadFromStore()
+        let stats = await engine2.refreshWithStats()
+        #expect(stats.filesIndexed == 1)
+        // Only the new file's text chunk(s) were embedded — zero calls for the 36 hub probes.
+        #expect(embedder2.calls == 1)
+    }
 }

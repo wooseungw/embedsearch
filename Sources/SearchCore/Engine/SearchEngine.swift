@@ -74,8 +74,13 @@ public actor SearchEngine: SearchService {
     private var continuations: [UUID: AsyncStream<EngineState>.Continuation] = [:]
     private var runningRefresh: Task<IndexStats, Never>?
     /// A refresh was requested while one ran: run once more when it finishes (it may have scanned
-    /// before the change).
+    /// before the change). If any queued request asks for a full refresh, that wins over files-only.
     private var refreshAgain = false
+    private var pendingFilesOnly = false
+    /// When true (battery / Low Power Mode), prefer lower-power paths: background QoS / bounded
+    /// E-core file extraction, and skip cold-loading an unloaded model when lexical already has a
+    /// high-confidence hit (exact app name, pure Hangul initials, or single-token strong match).
+    public private(set) var batterySaving = false
     private var queryVectorCache: [String: [Float]] = [:]
     private var queryVectorOrder: [String] = []
     private let now: @Sendable () -> Date
@@ -264,6 +269,12 @@ public actor SearchEngine: SearchService {
         fileFolders = FileScanner.normalized(folders)
     }
 
+    /// Enables or disables battery-saving behavior (background/bounded file extraction, skipping
+    /// cold model loads on strong lexical hits).
+    public func setBatterySaving(_ on: Bool) {
+        batterySaving = on
+    }
+
     /// Files under `roots` are still listed (found by name, dropped when gone) but their content is
     /// not read or embedded, and what is stored for them stays as it is, until they are no longer
     /// deferred or a refresh asks for them (`refreshWithStats(includingDeferred:)`). The App defers
@@ -271,7 +282,10 @@ public actor SearchEngine: SearchService {
     public func setDeferredFileRoots(_ roots: [URL]) {
         let new = FileScanner.normalized(roots)
         // A run under way left those files out: run once more for them.
-        if runningRefresh != nil, deferredFileRoots.contains(where: { !new.contains($0) }) { refreshAgain = true }
+        if runningRefresh != nil, deferredFileRoots.contains(where: { !new.contains($0) }) {
+            if !refreshAgain { pendingFilesOnly = true }
+            refreshAgain = true
+        }
         deferredFileRoots = new
     }
 
@@ -350,23 +364,38 @@ public actor SearchEngine: SearchService {
         _ = await refreshWithStats(includingDeferred: includingDeferred)
     }
 
+    /// Rescans only `fileFolders` and keeps already-loaded apps, settings, commands, and their
+    /// item vectors untouched — avoiding Spotlight, `.appex`, and `/usr/bin/shortcuts` work on
+    /// every FSEvents file notification. Falls back to a full refresh if non-file items have not
+    /// been loaded yet.
+    public func refreshFiles(includingDeferred: Bool = false) async {
+        _ = await refreshWithStats(includingDeferred: includingDeferred, filesOnly: true)
+    }
+
     /// `refresh()` returning what it did. Concurrent calls share one run; a call during a run makes
     /// it run once more, so a change made after the run's scan is not missed. `includingDeferred`
     /// reads the files under `deferredFileRoots` too, in the next run that indexes files.
     @discardableResult
-    public func refreshWithStats(includingDeferred: Bool = false) async -> IndexStats {
+    public func refreshWithStats(includingDeferred: Bool = false, filesOnly: Bool = false) async -> IndexStats {
         if includingDeferred { includeDeferredNext = true }
         if let running = runningRefresh {
+            if !refreshAgain {
+                pendingFilesOnly = filesOnly
+            } else if !filesOnly {
+                pendingFilesOnly = false
+            }
             refreshAgain = true
             return await running.value
         }
         // Isolated to the engine, so checking `refreshAgain` and clearing `runningRefresh` happen
         // with no suspension in between: no request falls into a gap.
         let task = Task {
-            var stats = await self.performRefresh()
+            var stats = await self.performRefresh(filesOnly: filesOnly)
             while self.refreshAgain {
+                let nextFilesOnly = self.pendingFilesOnly
                 self.refreshAgain = false
-                stats = await self.performRefresh()
+                self.pendingFilesOnly = false
+                stats = await self.performRefresh(filesOnly: nextFilesOnly)
             }
             self.runningRefresh = nil
             return stats
@@ -375,44 +404,53 @@ public actor SearchEngine: SearchService {
         return await task.value
     }
 
-    private func performRefresh() async -> IndexStats {
+    private func performRefresh(filesOnly: Bool = false) async -> IndexStats {
         var stats = IndexStats()
         let scanStart = Date()
 
-        let sources = self.sources
-        let loaded = await withTaskGroup(of: (Int, Result<[SearchItem], Error>, Double).self) { group in
-            for (i, source) in sources.enumerated() {
-                group.addTask {
-                    let start = Date()
-                    let result: Result<[SearchItem], Error>
-                    do { result = .success(try await source.loadItems()) } catch { result = .failure(error) }
-                    return (i, result, Date().timeIntervalSince(start))
-                }
-            }
-            var out: [(Int, Result<[SearchItem], Error>, Double)] = []
-            for await r in group { out.append(r) }
-            return out.sorted { $0.0 < $1.0 }
-        }
+        let reuseNonFileItems = filesOnly && items.contains { $0.kind != .file }
         var merged: [SearchItem] = []
         var seen = Set<String>()
-        for (i, result, elapsed) in loaded {
-            let name = sources[i].name
-            stats.sourceSeconds[name] = elapsed
-            switch result {
-            case .success(let list):
-                stats.sourceCounts[name] = list.count
-                for item in list where seen.insert(item.id).inserted { merged.append(item) }
-            case .failure(let error):
-                stats.sourceErrors[name] = String(describing: error)
+        var failedSources = false
+        if reuseNonFileItems {
+            for item in items where item.kind != .file && seen.insert(item.id).inserted {
+                merged.append(item)
             }
+        } else {
+            let sources = self.sources
+            let loaded = await withTaskGroup(of: (Int, Result<[SearchItem], Error>, Double).self) { group in
+                for (i, source) in sources.enumerated() {
+                    group.addTask {
+                        let start = Date()
+                        let result: Result<[SearchItem], Error>
+                        do { result = .success(try await source.loadItems()) } catch { result = .failure(error) }
+                        return (i, result, Date().timeIntervalSince(start))
+                    }
+                }
+                var out: [(Int, Result<[SearchItem], Error>, Double)] = []
+                for await r in group { out.append(r) }
+                return out.sorted { $0.0 < $1.0 }
+            }
+            for (i, result, elapsed) in loaded {
+                let name = sources[i].name
+                stats.sourceSeconds[name] = elapsed
+                switch result {
+                case .success(let list):
+                    stats.sourceCounts[name] = list.count
+                    for item in list where seen.insert(item.id).inserted { merged.append(item) }
+                case .failure(let error):
+                    stats.sourceErrors[name] = String(describing: error)
+                }
+            }
+            failedSources = !stats.sourceErrors.isEmpty
         }
-        let failedSources = !stats.sourceErrors.isEmpty
 
         // Files of the chosen folders, listed off the actor (a big folder takes a while).
         let scanner = FileScanner(folders: fileFolders)
+        let scanPriority: TaskPriority = batterySaving ? .background : .utility
         if !scanner.folders.isEmpty {
             let start = Date()
-            let scan = await Task.detached(priority: .utility) { scanner.scan() }.value
+            let scan = await Task.detached(priority: scanPriority) { scanner.scan() }.value
             stats.sourceSeconds["files"] = Date().timeIntervalSince(start)
             stats.sourceCounts["files"] = scan.items.count
             if !scan.failedFolders.isEmpty {
@@ -448,7 +486,11 @@ public actor SearchEngine: SearchService {
         stats.scanSeconds = Date().timeIntervalSince(scanStart)
         for item in items { stats.itemCounts[item.kind, default: 0] += 1 }
 
-        await embedItems(&stats)
+        if !reuseNonFileItems || vectors == nil {
+            await embedItems(&stats)
+        } else {
+            stats.vectorCount = vectors?.count ?? 0
+        }
         await indexFiles(&stats)
         settleState()
         return stats
@@ -528,8 +570,26 @@ public actor SearchEngine: SearchService {
         let start = Date()
         let snapshot = items, snapshotHashes = hashes
 
-        let cached = (try? cachedVectors(info)) ?? (index: VectorIndex(dimensions: info.dimensions), hashes: [])
-        vectors = cached.index
+        // Keep the in-memory vector matrix when it already covers every current non-file item
+        // (avoids two SQLite scans + float16 widening on refreshes where items didn't change).
+        var coveredInMemory = false
+        if let existing = vectors, existing.dimensions == info.dimensions {
+            coveredInMemory = true
+            for item in snapshot where item.kind != .file {
+                if !existing.contains(item.id) {
+                    coveredInMemory = false
+                    break
+                }
+            }
+        }
+        let cachedHashes: Set<String>
+        if coveredInMemory {
+            cachedHashes = Set(zip(snapshot, snapshotHashes).compactMap { $0.0.kind != .file ? $0.1 : nil })
+        } else {
+            let cached = (try? cachedVectors(info)) ?? (index: VectorIndex(dimensions: info.dimensions), hashes: [])
+            vectors = cached.index
+            cachedHashes = cached.hashes
+        }
 
         // File items are embedded from their content (`indexFiles`), not from their text card.
         var missing: [(hash: String, item: SearchItem)] = []
@@ -537,7 +597,7 @@ public actor SearchEngine: SearchService {
         var cardItems = 0
         for (item, hash) in zip(snapshot, snapshotHashes) where item.kind != .file {
             cardItems += 1
-            if !cached.hashes.contains(hash) && queued.insert(hash).inserted { missing.append((hash, item)) }
+            if !cachedHashes.contains(hash) && queued.insert(hash).inserted { missing.append((hash, item)) }
         }
         stats.embeddingCacheHits = cardItems - missing.count
 
@@ -589,7 +649,7 @@ public actor SearchEngine: SearchService {
         }
         if stats.embeddingError == nil, self.embedder?.info.cacheKey == key {
             semanticFailure = nil
-            _ = try? store.pruneEmbeddings(keeping: Set(snapshotHashes), modelKey: key)
+            _ = try? store.pruneEmbeddings(keeping: Set(snapshotHashes).union(Self.hubProbeHashes), modelKey: key)
             _ = try? store.pruneOtherModels(keeping: key)
         }
         stats.vectorCount = vectors?.count ?? 0
@@ -816,6 +876,7 @@ public actor SearchEngine: SearchService {
         // meanwhile: read without it, they would be stored as PDFKit text for good.
         var left = Set<String>()
         if let reader = pdfReader {
+            let background = batterySaving
             for start in stride(from: 0, to: pdfs.count, by: max(1, reader.filesPerRun)) {
                 let folders = fileFolders
                 let run = pdfs[start..<min(start + reader.filesPerRun, pdfs.count)]
@@ -824,7 +885,7 @@ public actor SearchEngine: SearchService {
                 }
                 left.formUnion(run.filter { !group.contains($0) })
                 let structureStart = Date()
-                if !group.isEmpty { structures.merge(await Self.readPDFs(group, with: reader)) { first, _ in first } }
+                if !group.isEmpty { structures.merge(await Self.readPDFs(group, with: reader, background: background)) { first, _ in first } }
                 stats.pdfStructureSeconds += Date().timeIntervalSince(structureStart)
                 done += run.count
                 publish(.indexing(done: done, total: total))
@@ -859,7 +920,8 @@ public actor SearchEngine: SearchService {
             publish(.indexing(done: done, total: total))
             let paths = batch.map { file[$0]!.path }
             let readStart = Date()
-            let contents = await Self.extract(paths, structures: paths.map { structures.removeValue(forKey: $0) }, with: extractor)
+            let contents = await Self.extract(paths, structures: paths.map { structures.removeValue(forKey: $0) },
+                                              with: extractor, background: batterySaving)
             stats.fileReadSeconds += Date().timeIntervalSince(readStart)
             let textStart = Date()
 
@@ -1052,16 +1114,26 @@ public actor SearchEngine: SearchService {
     }
 
     /// Reads `paths` on GCD's threads: PDF parsing and text recognition block, and on the
-    /// cooperative pool they would hold up searches.
+    /// cooperative pool they would hold up searches. On battery (`background: true`), runs at
+    /// `.background` QoS (Efficiency cores) with bounded concurrency.
     private static func extract(_ paths: [String], structures: [PDFStructure?],
-                                with extractor: FileContentExtractor) async -> [FileContent] {
+                                with extractor: FileContentExtractor, background: Bool = false) async -> [FileContent] {
         await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
+            DispatchQueue.global(qos: background ? .background : .utility).async {
                 var out = [FileContent](repeating: FileContent(), count: paths.count)
                 out.withUnsafeMutableBufferPointer { buffer in
                     nonisolated(unsafe) let slots = buffer
-                    DispatchQueue.concurrentPerform(iterations: paths.count) { i in
-                        slots[i] = extractor.extract(path: paths[i], structure: structures[i])
+                    if background, paths.count > 2 {
+                        let workers = 2
+                        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                            for i in stride(from: worker, to: paths.count, by: workers) {
+                                slots[i] = extractor.extract(path: paths[i], structure: structures[i])
+                            }
+                        }
+                    } else {
+                        DispatchQueue.concurrentPerform(iterations: paths.count) { i in
+                            slots[i] = extractor.extract(path: paths[i], structure: structures[i])
+                        }
                     }
                 }
                 continuation.resume(returning: out)
@@ -1070,9 +1142,10 @@ public actor SearchEngine: SearchService {
     }
 
     /// One opendataloader-pdf run (a JVM process) over `paths`, on a GCD thread.
-    private static func readPDFs(_ paths: [String], with reader: OpenDataLoader) async -> [String: PDFStructure] {
+    private static func readPDFs(_ paths: [String], with reader: OpenDataLoader,
+                                 background: Bool = false) async -> [String: PDFStructure] {
         await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
+            DispatchQueue.global(qos: background ? .background : .utility).async {
                 continuation.resume(returning: reader.read(paths))
             }
         }
@@ -1085,12 +1158,29 @@ public actor SearchEngine: SearchService {
         return vectors
     }
 
+    /// Deterministic cache keys for `hubProbes` stored in the `embedding` table.
+    private static let hubProbeHashes: [String] = hubProbes.map { IndexStore.hashHex("hub-probe:\($0)") }
+
     private func hubProbeVectors(_ vision: inout VisionUse, text: any TextEmbedder,
                                  _ stats: inout IndexStats) async throws -> [[Float]] {
-        let key = text.info.cacheKey
+        let info = text.info
+        let key = info.cacheKey
         if let probes = probeVectors, probes.key == key { return probes.vectors }
+        let probeHashes = Self.hubProbeHashes
+        if let (rows, matrix) = try? store.embeddingMatrix(hashes: probeHashes, modelKey: key, dimensions: info.dimensions),
+           rows.count == probeHashes.count {
+            let d = info.dimensions
+            var loaded = [[Float]](repeating: [], count: probeHashes.count)
+            for (slot, rowIndex) in rows.enumerated() {
+                loaded[Int(rowIndex)] = Array(matrix[(slot * d)..<((slot + 1) * d)])
+            }
+            probeVectors = (key, loaded)
+            return loaded
+        }
         let stored = try await embedTexts(Self.hubProbes.map { .query($0) }, &vision, text: text, &stats)
             .map(IndexStore.storedPrecision)
+        let toSave = Dictionary(uniqueKeysWithValues: zip(probeHashes, stored))
+        try? store.saveEmbeddings(toSave, modelKey: key)
         probeVectors = (key, stored)
         return stored
     }
@@ -1135,7 +1225,9 @@ public actor SearchEngine: SearchService {
         var semantic: [HybridRanker.SemanticHit]?
         var files: [HybridRanker.SemanticHit] = []
         if mode != .lexical {
-            let hits = try await semanticHits(for: trimmed, lexicalIDs: lex.map(\.itemID))
+            let skipColdLoad = batterySaving && mode == .hybrid && hasStrongLexicalMatch(analysis, lexical: lex)
+            let hits = try await semanticHits(for: trimmed, cacheKey: analysis.normalized,
+                                              lexicalIDs: lex.map(\.itemID), skipColdLoad: skipColdLoad)
             semantic = hits?.items
             files = hits?.files ?? []
             if mode == .semantic, semantic == nil { return [] }
@@ -1184,10 +1276,24 @@ public actor SearchEngine: SearchService {
         return results
     }
 
+    /// True when lexical search already has a high-confidence non-file answer so battery mode can
+    /// avoid cold-loading an unloaded ~0.9 GB model: an exact app name, pure Hangul initials (which
+    /// carry no semantic signal for EmbeddingGemma), or a single-word strong prefix/exact name hit.
+    private func hasStrongLexicalMatch(_ analysis: QueryAnalysis, lexical lex: [LexicalHit]) -> Bool {
+        if Hangul.isChoseongQuery(analysis.normalized), !lex.isEmpty { return true }
+        guard analysis.words.count <= 1 else { return false }
+        if appsByExactName[analysis.normalized] != nil { return true }
+        if let first = lex.first, first.score >= 0.88,
+           let pos = position[first.itemID], items[Int(pos)].kind != .file {
+            return true
+        }
+        return false
+    }
+
     /// Cosine-ranked item hits for the top candidates plus every lexical candidate (cosine only), and
     /// file hits past `minFileScore` (see `ChunkIndex`); nil when semantic search is unavailable (no
     /// embedder or vectors, or the query embedding failed).
-    private func semanticHits(for query: String, lexicalIDs: [String])
+    private func semanticHits(for query: String, cacheKey: String, lexicalIDs: [String], skipColdLoad: Bool = false)
         async throws -> (items: [HybridRanker.SemanticHit], files: [HybridRanker.SemanticHit])? {
         let itemRows = vectors?.count ?? 0, fileRows = chunks?.rowCount ?? 0
         guard let embedder, itemRows > 0 || fileRows > 0 else { return nil }
@@ -1195,13 +1301,18 @@ public actor SearchEngine: SearchService {
         let qv: [Float]
         let key = embedder.info.cacheKey
         let historyEpoch = historyGeneration
-        if let cached = queryVectorCache[query] {
+        if let cached = queryVectorCache[cacheKey] {
             qv = cached
-        } else if storesQueryVectors, historyEnabled, let stored = try? store.queryVector(query, modelKey: key, now: now()), stored.count == dimensions {
+        } else if storesQueryVectors, historyEnabled, let stored = try? store.queryVector(cacheKey, modelKey: key, now: now()), stored.count == dimensions {
             // Searched before (maybe in an earlier run): no model load.
             qv = stored
-            rememberQueryVector(query, stored)
+            rememberQueryVector(cacheKey, stored)
         } else {
+            if skipColdLoad, let onDemand = embedder as? OnDemandEmbedder {
+                let textWarm = await onDemand.isLoadedOrLoading
+                let standInWarm = if let standIn = onDemand.standIn { await standIn.isLoadedOrLoading } else { false }
+                if !textWarm && !standInWarm { return nil }
+            }
             do {
                 guard let fresh = try await embedder.embed([.query(query)]).first, fresh.count == dimensions else {
                     throw EngineError.badEmbedderOutput(expected: 1, dimensions: dimensions)
@@ -1214,8 +1325,8 @@ public actor SearchEngine: SearchService {
                 guard self.embedder?.info.cacheKey == key else { return nil }
                 qv = v
                 if historyEpoch == historyGeneration {
-                    if storesQueryVectors, historyEnabled { try? store.saveQueryVector(v, query: query, modelKey: key, now: now()) }
-                    rememberQueryVector(query, v)
+                    if storesQueryVectors, historyEnabled { try? store.saveQueryVector(v, query: cacheKey, modelKey: key, now: now()) }
+                    rememberQueryVector(cacheKey, v)
                 }
             } catch is CancellationError {
                 throw CancellationError()

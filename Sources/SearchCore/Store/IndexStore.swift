@@ -430,8 +430,12 @@ public final class IndexStore: Sendable {
 
     /// SHA-256 (hex) of everything that feeds the embedding.
     public static func contentHash(_ item: SearchItem) -> String {
-        var content = item.embeddingContent
-        let digest = content.withUTF8 { SHA256.hash(data: UnsafeRawBufferPointer($0)) }
+        hashHex(item.embeddingContent)
+    }
+
+    static func hashHex(_ text: String) -> String {
+        var copy = text
+        let digest = copy.withUTF8 { SHA256.hash(data: UnsafeRawBufferPointer($0)) }
         return digest.withUnsafeBytes { hex($0) }
     }
 

@@ -235,6 +235,74 @@ struct SearchEngineTests {
         // release CLI (docs/eval-results.md). This bound only catches algorithmic regressions.
         #expect(worst < 0.1, "worst instantSearch \(worst * 1000) ms")
     }
+
+    @Test func refreshFilesSkipsNonFileSourcesAndNormalizedQueriesShareCache() async throws {
+        final class CountingSource: ItemSource, @unchecked Sendable {
+            let name = "counting"
+            let items: [SearchItem]
+            private let lock = NSLock()
+            private var _loads = 0
+            var loads: Int { lock.withLock { _loads } }
+            init(items: [SearchItem]) { self.items = items }
+            func loadItems() async throws -> [SearchItem] {
+                lock.withLock { _loads += 1 }
+                return items
+            }
+        }
+        let source = CountingSource(items: fixtureItems)
+        let embedder = FakeEmbedder()
+        let engine = SearchEngine(store: try IndexStore.inMemory(), embedder: embedder, sources: [source])
+        await engine.refresh()
+        #expect(source.loads == 1)
+
+        // File-only refresh keeps already-loaded non-file items without re-running sources.
+        await engine.refreshFiles()
+        #expect(source.loads == 1)
+
+        // Normalized query cache shares one vector across case/whitespace variants.
+        let callsBefore = embedder.calls
+        _ = try await engine.fullSearch("Calculator", limit: 5)
+        #expect(embedder.calls == callsBefore + 1)
+        _ = try await engine.fullSearch("  calculator  ", limit: 5)
+        #expect(embedder.calls == callsBefore + 1)
+    }
+
+    @Test func batterySavingSkipsColdModelLoadOnStrongLexicalAndInitialsHits() async throws {
+        let store = try IndexStore.inMemory()
+        let base = FakeEmbedder()
+        // Pre-populate item vectors in store so the second engine can warm-start with an unloaded model.
+        let primer = SearchEngine(store: store, embedder: base, sources: [StaticItemSource(items: fixtureItems)])
+        await primer.refresh()
+
+        final class LoadCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            var count: Int { lock.withLock { n } }
+            func inc() { lock.withLock { n += 1 } }
+        }
+        let loads = LoadCounter()
+        let onDemand = OnDemandEmbedder(info: base.info, idleTimeout: .seconds(60)) {
+            loads.inc()
+            return FakeEmbedder()
+        }
+        let engine = SearchEngine(store: store, embedder: onDemand, sources: [StaticItemSource(items: fixtureItems)])
+        await engine.setBatterySaving(true)
+        await engine.loadFromStore()
+        #expect(loads.count == 0)
+
+        // Exact app name and pure Hangul initials must not wake the cold model on battery.
+        let exact = try await engine.fullSearch("Calculator", limit: 5)
+        #expect(exact.first?.item.id == "app:com.apple.calculator")
+        #expect(loads.count == 0)
+
+        let initials = try await engine.fullSearch("ㄱㅅㄱ", limit: 5)
+        #expect(initials.first?.item.id == "app:com.apple.calculator")
+        #expect(loads.count == 0)
+
+        // A semantic-only query still wakes the model as expected.
+        _ = try await engine.fullSearch("화면이 너무 어두워", limit: 5)
+        #expect(loads.count == 1)
+    }
 }
 
 extension SearchEngine {
