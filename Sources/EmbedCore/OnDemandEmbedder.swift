@@ -4,7 +4,7 @@ import Foundation
 /// resident app pays for its memory only while it is being used. Concurrent users share one load,
 /// and the model is never released while a `use` is running.
 public actor OnDemandModel<Model: Sendable> {
-    public nonisolated let idleTimeout: Duration
+    public private(set) var idleTimeout: Duration
     private let load: @Sendable () async throws -> Model
     private let didUnload: @Sendable () -> Void
 
@@ -118,17 +118,41 @@ public actor OnDemandModel<Model: Sendable> {
         touch()
     }
 
+    /// Updates how long the model stays loaded while idle (e.g. shorter on battery). If the model
+    /// is already idle past the new timeout, it is released right away.
+    public func setIdleTimeout(_ timeout: Duration) {
+        guard timeout != idleTimeout else { return }
+        idleTimeout = timeout
+        guard model != nil, inFlight == 0, loading == nil else { return }
+        timerID += 1
+        unloadTimer?.cancel()
+        unloadTimer = nil
+        armTimer()
+    }
+
     /// Marks a use and (re)arms the idle timer while a model is held and idle.
     private func touch() {
         lastUse = .now
         guard model != nil, inFlight == 0, loading == nil, unloadTimer == nil else { return }
+        armTimer()
+    }
+
+    private func armTimer() {
+        guard model != nil, inFlight == 0, loading == nil, unloadTimer == nil else { return }
+        let idle = ContinuousClock.now - lastUse
+        if idle >= idleTimeout {
+            release()
+            return
+        }
+        let initialWait = max(idleTimeout - idle, .milliseconds(10))
         timerID += 1
-        unloadTimer = Task { [weak self, idleTimeout, timerID] in
-            var wait = idleTimeout
+        let id = timerID
+        unloadTimer = Task { [weak self] in
+            var wait = initialWait
             while true {
                 try? await Task.sleep(for: wait)
                 guard !Task.isCancelled, let self else { return }
-                guard let remaining = await self.unloadIfIdle(timer: timerID) else { return }
+                guard let remaining = await self.unloadIfIdle(timer: id) else { return }
                 wait = remaining
             }
         }
@@ -211,6 +235,7 @@ public struct OnDemandEmbedder: TextEmbedder {
 
     public func prepare() async { await model.prepare() }
     public func keepAlive() async { await model.keepAlive() }
+    public func setIdleTimeout(_ timeout: Duration) async { await model.setIdleTimeout(timeout) }
     @discardableResult public func unload() async -> Bool { await model.unload() }
     public var isLoaded: Bool { get async { await model.isLoaded } }
     public var isLoadedOrLoading: Bool { get async { await model.isLoadedOrLoading } }

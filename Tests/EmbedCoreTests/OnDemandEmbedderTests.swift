@@ -191,6 +191,18 @@ struct OnDemandEmbedderTests {
         #expect(bodyCalls.count == 0)
     }
 
+    @Test func setIdleTimeoutReleasesAlreadyIdleModelImmediately() async throws {
+        let unloads = Counter()
+        let embedder = makeEmbedder(idle: .seconds(60), unloads: unloads)
+        _ = try await embedder.embed([.query("a")])
+        #expect(await embedder.isLoaded)
+        try await Task.sleep(for: .milliseconds(60))
+        // Shortening the timeout below the already-elapsed idle duration releases at once.
+        await embedder.setIdleTimeout(.milliseconds(30))
+        #expect(await embedder.isLoaded == false)
+        #expect(unloads.count == 1)
+    }
+
     @Test func useIfLoadedNeverLoads() async throws {
         let loads = Counter()
         let embedder = makeEmbedder(idle: .seconds(60), loadDelay: .milliseconds(50), loads: loads)
