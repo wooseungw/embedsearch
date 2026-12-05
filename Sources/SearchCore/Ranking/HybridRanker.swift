@@ -14,11 +14,15 @@ public enum HybridRanker {
         public let score: Double?
         /// File hits: the page the best chunk starts on (see `ScoreBreakdown.page`).
         public let page: Int?
-        public init(itemID: String, cosine: Double, score: Double? = nil, page: Int? = nil) {
+        /// Item hits: the cosine's standard score among the query's cosines to every item
+        /// (`ScoreBreakdown.semanticZ`); nil when unknown (then only `minSemanticCosine` applies).
+        public let z: Double?
+        public init(itemID: String, cosine: Double, score: Double? = nil, page: Int? = nil, z: Double? = nil) {
             self.itemID = itemID
             self.cosine = cosine
             self.score = score
             self.page = page
+            self.z = z
         }
     }
 
@@ -88,6 +92,7 @@ public enum HybridRanker {
             let id: String
             var lexRank: Int?
             var lexScore: Double?
+            var lexTier: MatchTier?
             var semRank: Int?
             var fileRank: Int?
             var fileMargin: Double = 0
@@ -96,6 +101,7 @@ public enum HybridRanker {
             var filePage: Int?
             var keywordPage: Int?
             var cosine: Double?
+            var semanticZ: Double?
             var frecency: Double = 0
             var memory: Double = 0
         }
@@ -131,18 +137,29 @@ public enum HybridRanker {
                 let s = slot(hit.itemID)
                 accs[s].lexRank = r
                 accs[s].lexScore = hit.score
+                accs[s].lexTier = hit.tier
             }
         }
         let semantic = mode == .lexical ? [] : (inputSemantic ?? [])
         for (i, hit) in semantic.enumerated() {
             let inCandidates = i < config.semanticCandidates
+            // Semantic evidence counts when it stands out among all items, or backs a name match.
+            // The 10th-closest item to "모자 쓴 여자" is as unrelated as the 500th, and its rank must
+            // not lift a stray name match ("다크 모드 전환", lexical 0.018) above the pictures of a
+            // woman in a cap; but "시스템 설정" sits among hundreds of similar settings, so its
+            // standard score stays low (1.7) while its rank still tells it from them.
+            let standsOut = mode == .semantic || hit.z.map { $0 >= config.minSemanticZ } ?? true
             if let s = slots[hit.itemID] {
                 accs[s].cosine = hit.cosine
-                if inCandidates { accs[s].semRank = i + 1 }
-            } else if inCandidates, mode == .semantic || hit.cosine >= config.minSemanticCosine {
+                accs[s].semanticZ = hit.z
+                if inCandidates, standsOut || (accs[s].lexScore ?? 0) >= config.minLexicalForSemanticRank {
+                    accs[s].semRank = i + 1
+                }
+            } else if inCandidates, standsOut, mode == .semantic || hit.cosine >= config.minSemanticCosine {
                 let s = slot(hit.itemID)
                 accs[s].semRank = i + 1
                 accs[s].cosine = hit.cosine
+                accs[s].semanticZ = hit.z
             }
         }
         if mode == .hybrid {
@@ -167,6 +184,21 @@ public enum HybridRanker {
             for s in accs.indices { accs[s].frecency = frecency[accs[s].id] ?? 0 }
         }
 
+        // A stray name match — fuzzy (letters scattered across a long title), weak, and unrelated
+        // in meaning — is noise once the embedding has had its say: "회의록" matched "헤드 포인터" at
+        // 0.19 with a semantic standard score of −0.4, while typos that mean the item ("게산기",
+        // "blutooth") stand at 2.9 and above. Only the fuzzy tier: one exact word of a two-word
+        // query also scores below 0.25 ("orca 워크트리" → Orca, 0.19) and is a real match. Initials
+        // queries keep their matches (their meaning is not in the letters), and so does anything
+        // used before.
+        let vetsWeakNames = mode == .hybrid && inputSemantic != nil && !Hangul.isChoseongQuery(analysis.normalized)
+        func isStray(_ a: Acc) -> Bool {
+            guard vetsWeakNames, a.fileRank == nil, a.keywordRank == nil, a.memory == 0,
+                  a.frecency == 0, a.lexTier == .fuzzy, let lexScore = a.lexScore, lexScore < config.weakLexicalScore,
+                  let z = a.semanticZ else { return false }
+            return z < config.minSemanticZForWeakLexical
+        }
+
         // Score every candidate with a kind, then keep the best `limit` under the same total order
         // as a full sort (score desc, lexical rank, id).
         var scores = [Double](repeating: 0, count: accs.count)
@@ -174,7 +206,7 @@ public enum HybridRanker {
         var scored: [Int] = []
         scored.reserveCapacity(accs.count)
         for (s, a) in accs.enumerated() {
-            guard let kind = kind(a.id) else { continue }
+            guard let kind = kind(a.id), !isStray(a) else { continue }
             var score = 0.0
             var bits: UInt8 = 0
             if mode == .semantic {
@@ -189,6 +221,7 @@ public enum HybridRanker {
                 if let r = a.semRank {
                     score += semanticRRFWeight * rrf(rank: r, k: config.rrfK)
                     score += cosineWeight * max(0, (a.cosine ?? 0) - config.cosineFloor)
+                    score += config.semanticZWeight * max(0, (a.semanticZ ?? 0) - config.minSemanticZ)
                     bits |= Signals.semantic
                 }
                 if let r = a.fileRank {
@@ -230,7 +263,7 @@ public enum HybridRanker {
                           breakdown: ScoreBreakdown(lexicalRank: a.lexRank, lexicalScore: a.lexScore, semanticRank: a.semRank ?? a.fileRank,
                                                     cosine: a.cosine, keywordRank: a.keywordRank, keywordCoverage: a.keywordCoverage,
                                                     frecencyBoost: a.frecency + a.memory, final: scores[s],
-                                                    page: a.keywordPage ?? a.filePage))
+                                                    page: a.keywordPage ?? a.filePage, semanticZ: a.semanticZ))
         }
     }
 

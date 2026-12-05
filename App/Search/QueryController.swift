@@ -71,23 +71,31 @@ final class QueryController {
     let service: any SearchService
     /// The clipboard mode's search (`ClipboardSearchService`); nil: no clipboard mode.
     let clipboardService: (any SearchService)?
-    private let debounce: Duration
+    private let debounceProvider: @MainActor () -> Duration
     private let limit: Int
-    @ObservationIgnored private var instantTask: Task<Void, Never>?
-    @ObservationIgnored private var fullTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var instantTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var fullTask: Task<Void, Never>?
     /// Query of the full search that is past its debounce and waiting on the service.
     @ObservationIgnored private var inFlightFullQuery: String?
     @ObservationIgnored private var fullSearchGeneration = 0
     @ObservationIgnored private var selectionTouched = false
-    @ObservationIgnored private var engineTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var engineTask: Task<Void, Never>?
     @ObservationIgnored private var reportedLayout = (rows: 0, headers: 0)
 
     init(service: any SearchService, clipboardService: (any SearchService)? = nil,
-         debounce: Duration = .milliseconds(200), limit: Int = 50) {
+         debounce: Duration = .milliseconds(200),
+         debounceProvider: (@MainActor () -> Duration)? = nil,
+         limit: Int = 50) {
         self.service = service
         self.clipboardService = clipboardService
-        self.debounce = debounce
+        self.debounceProvider = debounceProvider ?? { debounce }
         self.limit = limit
+    }
+
+    deinit {
+        instantTask?.cancel()
+        fullTask?.cancel()
+        engineTask?.cancel()
     }
 
     /// What searches go to in the current mode.
@@ -134,7 +142,8 @@ final class QueryController {
         let service = service
         engineTask = Task { [weak self] in
             for await state in await service.stateUpdates() {
-                self?.engineState = state
+                guard let self, !Task.isCancelled else { break }
+                self.engineState = state
             }
         }
     }
@@ -188,10 +197,11 @@ final class QueryController {
         return .opened(itemID: result.id)
     }
 
-    /// ⌘1–9 and clicks: open what is visible, stale or not.
+    /// ⌘1–9 and clicks: open what is visible, stale or not (even while the last Hangul syllable is
+    /// still underlined).
     @discardableResult
     func openResult(at index: Int) -> Bool {
-        guard !isComposing, results.indices.contains(index) else { return false }
+        guard results.indices.contains(index) else { return false }
         selectedIndex = index
         onOpen?(results[index], text)
         return true
@@ -246,7 +256,7 @@ final class QueryController {
     }
 
     private func scheduleFullSearch(_ query: String) {
-        let debounce = debounce
+        let debounce = debounceProvider()
         let service = activeService
         fullTask = Task { [weak self] in
             do { try await Task.sleep(for: debounce) } catch { return }

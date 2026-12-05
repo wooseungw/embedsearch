@@ -49,6 +49,18 @@ struct KeyCombo: Hashable, Codable, Sendable {
         return out + Self.keyName(Int(keyCode))
     }
 
+    /// Core single-Command macOS shortcuts (`⌘Q`, `⌘W`, `⌘C`, `⌘V`, …) that must never be hijacked
+    /// globally by the recorder.
+    var isReservedSystemShortcut: Bool {
+        guard carbonModifiers == UInt32(cmdKey) else { return false }
+        let reserved: Set<Int> = [
+            kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_H, kVK_ANSI_M,
+            kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_A,
+            kVK_ANSI_Z, kVK_ANSI_S, kVK_ANSI_Comma, kVK_Tab,
+        ]
+        return reserved.contains(Int(keyCode))
+    }
+
     /// An enabled macOS system shortcut (System Settings › Keyboard › Shortcuts) uses this combo,
     /// e.g. ⌃Space for "select previous input source". Registration still succeeds but never fires.
     var conflictingSystemShortcut: Bool {

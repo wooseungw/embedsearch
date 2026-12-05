@@ -139,8 +139,14 @@ public struct VectorIndex: Sendable {
     static func topK(_ values: UnsafeBufferPointer<Float>, k: Int) -> [Int] {
         let k = min(k, values.count)
         guard k > 0 else { return [] }
-        // "a ranks below b" for the min-heap root = the worst kept element.
-        @inline(__always) func below(_ a: Int, _ b: Int) -> Bool { values[a] < values[b] || (values[a] == values[b] && a > b) }
+        // "a ranks below b" for the min-heap root = the worst kept element. NaN always ranks below
+        // any non-NaN value so strict weak ordering holds even on corrupted vectors.
+        @inline(__always) func below(_ a: Int, _ b: Int) -> Bool {
+            let va = values[a], vb = values[b]
+            if va.isNaN { return !vb.isNaN || a > b }
+            if vb.isNaN { return false }
+            return va < vb || (va == vb && a > b)
+        }
         var heap = [Int](unsafeUninitializedCapacity: k) { _, n in n = 0 }
         for i in 0..<values.count {
             if heap.count < k {

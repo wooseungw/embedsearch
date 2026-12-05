@@ -57,6 +57,7 @@ final class Updater: NSObject {
 
     func checkForUpdates() {
         guard isEnabled else { return }
+        NSApp.activate()
         controller.checkForUpdates(nil)
     }
 
@@ -78,7 +79,7 @@ final class Updater: NSObject {
     private func place(_ window: NSWindow) {
         guard !placed.contains(window) else { return }
         placed.add(window)
-        let screen = ActiveScreen.current
+        guard let screen = ActiveScreen.current else { return }
         if window.screen != screen {
             window.setFrameOrigin(ActiveScreen.origin(for: window.frame.size, on: screen))
         }

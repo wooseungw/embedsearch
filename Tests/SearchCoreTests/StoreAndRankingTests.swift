@@ -1,3 +1,4 @@
+import EmbedCore
 import Foundation
 import GRDB
 import Testing
@@ -336,5 +337,88 @@ extension IndexStoreTests {
             #expect(page == 2)
         }
         #expect(count == 1)
+    }
+}
+
+extension IndexStoreTests {
+    @Test func v10ConvertsChunksToInt8AndStillReadsFloat16RowsWrittenLater() throws {
+        let folder = try TempDir(), url = folder.url.appending(path: "chunks.sqlite")
+        let queue = try DatabaseQueue(path: url.path)
+        try IndexStore.migrator.migrate(queue, upTo: "v9-file-retry")
+        let before = VectorMath.normalized([1, 2, 3, 4, 5, 6, 7, 8])
+        let later = VectorMath.normalized([8, 7, 6, 5, 4, 3, 2, 1])
+        try queue.write { db in
+            try db.execute(sql: "INSERT INTO model (id, key) VALUES (1, 'm')")
+            try db.execute(sql: "INSERT INTO fileIndexed (modelId,fileHash,chunks,partial,error,indexedAt,hasText) VALUES (1,'a',1,0,NULL,0,1), (1,'b',1,0,NULL,0,1)")
+            try db.execute(sql: "INSERT INTO fileChunk (modelId,fileHash,seq,kind,hub,vector,page) VALUES (1,'a',0,2,0.5,?,NULL)",
+                           arguments: [IndexStore.float16Data(before)])
+        }
+        try IndexStore.migrator.migrate(queue)
+        // An older build, which knows nothing of v10, keeps writing float16.
+        try queue.write { db in
+            try db.execute(sql: "INSERT INTO fileChunk (modelId,fileHash,seq,kind,hub,vector,page) VALUES (1,'b',0,0,0.25,?,3)",
+                           arguments: [IndexStore.float16Data(later)])
+        }
+        try queue.close()
+        let store = try IndexStore(url: url)
+        var rows: [String: (ChunkKind, Float, Int?, [Float])] = [:]
+        try store.forEachFileChunk(hashes: ["a", "b"], modelKey: "m", dimensions: 8) { hash, kind, hub, page, bytes in
+            #expect(bytes.count == Int8Vector.byteCount(dimensions: 8))
+            rows[hash] = (kind, hub, page, Int8Vector.floats(Data(bytes)))
+        }
+        #expect(rows["a"]?.0 == .image && rows["a"]?.1 == 0.5 && rows["a"]?.2 == nil)
+        #expect(rows["b"]?.0 == .text && rows["b"]?.1 == 0.25 && rows["b"]?.2 == 3)
+        #expect(rows["a"].map { VectorMath.dot($0.3, before) > 0.999 } == true)
+        #expect(rows["b"].map { VectorMath.dot($0.3, later) > 0.999 } == true)
+        #expect(try store.fileChunkBytes() == Int8Vector.byteCount(dimensions: 8) + 16)
+    }
+
+    @Test func keywordMatchesPrefersHigherCoverageChunkOverShortBM25Chunk() throws {
+        let folder = try TempDir()
+        let store = try IndexStore(url: folder.url.appending(path: "kw.sqlite"))
+        let modelKey = "m"
+        // File "multi" has a short 1-word title chunk (high BM25 for "alpha") AND a longer body
+        // chunk containing both "alpha" and "beta". Deduplicating after coverage keeps the body chunk.
+        let multiChunks: [FileChunk] = [
+            .init(kind: .text, hub: 0, vector: [1, 0], page: 1),
+            .init(kind: .text, hub: 0, vector: [1, 0], page: 2),
+        ]
+        let otherChunks: [FileChunk] = [
+            .init(kind: .text, hub: 0, vector: [0, 1], page: 1),
+        ]
+        try store.saveFileChunks([
+            (hash: "multi", record: FileIndexRecord(chunks: 2, partial: false, error: nil), chunks: multiChunks),
+            (hash: "other", record: FileIndexRecord(chunks: 1, partial: false, error: nil), chunks: otherChunks),
+        ], modelKey: modelKey)
+        let filler = Array(repeating: "filler", count: 40).joined(separator: " ")
+        _ = try store.saveFileTexts([
+            (hash: "multi", texts: [
+                .init(kind: .text, text: "alpha", page: 1),
+                .init(kind: .text, text: "alpha beta " + filler, page: 2),
+            ]),
+            (hash: "other", texts: [
+                .init(kind: .text, text: "gamma delta", page: 1),
+            ]),
+        ])
+
+        let matches = try store.keywordMatches(words: [["alpha"], ["beta"]], chunks: 20)
+        let multi = try #require(matches.first { $0.fileHash == "multi" })
+        #expect(multi.coverage > 0.99)
+        #expect(multi.page == 2)
+    }
+
+    @Test func resultSectionsKeepsMemoryFilesAndMemorySettings() {
+        let file = SearchItem(id: "file:/tmp/report.pdf", kind: .file, title: "report.pdf", subtitle: "/tmp",
+                              keywords: ["report"], embeddingTitle: "report", embeddingText: "1 1",
+                              action: .openFile(path: "/tmp/report.pdf"), icon: .filePath("/tmp/report.pdf"))
+        let setting = SearchItem(id: "setting:net#root", kind: .systemSetting, title: "Network", subtitle: nil,
+                                 keywords: [], embeddingTitle: "Network", embeddingText: "Network",
+                                 action: .openURL("x-apple.systempreferences:net"), icon: .systemSymbol("gear"))
+        let rememberedFile = SearchResult(item: file, score: 0.4, signals: [.memory], breakdown: ScoreBreakdown())
+        let rememberedSetting = SearchResult(item: setting, score: 0.3, signals: [.memory], breakdown: ScoreBreakdown())
+        let arranged = ResultSections.arrange([rememberedFile, rememberedSetting],
+                                              analysis: QueryAnalyzer.analyze("예산"), config: RankingConfig())
+        #expect(arranged.map(\.id) == [file.id, setting.id])
+        #expect(arranged.allSatisfy { $0.section == .main })
     }
 }

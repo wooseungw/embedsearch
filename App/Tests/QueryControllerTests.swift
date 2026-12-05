@@ -231,6 +231,12 @@ struct QueryControllerTests {
         #expect(controller.openResult(at: 2))
         #expect(log.opened.map(\.id) == ["z-3"])
         #expect(!controller.openResult(at: 7))
+
+        // Clicking or pressing ⌘1–9 while the next Hangul syllable is still underlined still opens the visible row.
+        controller.inputChanged(text: "zㅎ", composing: true)
+        #expect(controller.isComposing)
+        #expect(controller.openResult(at: 0))
+        #expect(log.opened.map(\.id) == ["z-3", "z-1"])
     }
 
     @Test func selectionClampsAndResetsForNewQuery() async throws {

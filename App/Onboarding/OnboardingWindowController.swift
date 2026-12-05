@@ -24,7 +24,9 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             self?.window?.close()
         })
         window.setContentSize(OnboardingView.size)
-        window.setFrameOrigin(ActiveScreen.origin(for: window.frame.size, on: ActiveScreen.current))
+        if let screen = ActiveScreen.current {
+            window.setFrameOrigin(ActiveScreen.origin(for: window.frame.size, on: screen))
+        }
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         // An accessory app may not get activated (cooperative activation): on top anyway.

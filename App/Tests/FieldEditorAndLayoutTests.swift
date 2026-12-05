@@ -93,6 +93,29 @@ struct LauncherFieldEditorTests {
         #expect(moves == [1, -1])
     }
 
+    @Test func controlNavigationCommitsHangulCompositionAndReplaceAllMovesCaretToEnd() {
+        let editor = LauncherFieldEditor(frame: NSRect(x: 0, y: 0, width: 300, height: 30))
+        var moves: [Int] = []
+        editor.onControlNavigation = { moves.append($0) }
+        mark(editor, "한")
+        editor.keyDown(with: Self.key(kVK_ANSI_N, characters: "\u{0e}", ignoring: "ㅜ", flags: .control))
+        #expect(!editor.hasMarkedText())
+        #expect(editor.string == "한")
+        #expect(moves == [1])
+
+        editor.replaceAll(with: "hello")
+        #expect(editor.selectedRange() == NSRange(location: 5, length: 0))
+    }
+
+    @Test func reservedSystemShortcutsAreRejected() {
+        #expect(KeyCombo(keyCode: UInt32(kVK_ANSI_Q), carbonModifiers: UInt32(cmdKey)).isReservedSystemShortcut)
+        #expect(KeyCombo(keyCode: UInt32(kVK_ANSI_W), carbonModifiers: UInt32(cmdKey)).isReservedSystemShortcut)
+        #expect(KeyCombo(keyCode: UInt32(kVK_ANSI_C), carbonModifiers: UInt32(cmdKey)).isReservedSystemShortcut)
+        #expect(!KeyCombo.optionSpace.isReservedSystemShortcut)
+        #expect(!KeyCombo.optionShiftV.isReservedSystemShortcut)
+        #expect(!KeyCombo(keyCode: UInt32(kVK_ANSI_Q), carbonModifiers: UInt32(cmdKey | optionKey)).isReservedSystemShortcut)
+    }
+
     static func key(_ code: Int, characters: String, ignoring: String? = nil,
                     flags: NSEvent.ModifierFlags = []) -> NSEvent {
         NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0,

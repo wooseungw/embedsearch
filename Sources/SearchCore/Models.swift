@@ -101,10 +101,13 @@ public struct ScoreBreakdown: Codable, Sendable, Hashable {
     /// matched, for images, and when the content match was the document as a whole (its card:
     /// title, headings, abstract).
     public var page: Int?
+    /// Items: how far the item's cosine stands out among the query's cosines to every item, in
+    /// standard deviations (see `RankingConfig.minSemanticZ`). Nil for files and without semantics.
+    public var semanticZ: Double?
 
     public init(lexicalRank: Int? = nil, lexicalScore: Double? = nil, semanticRank: Int? = nil,
                 cosine: Double? = nil, keywordRank: Int? = nil, keywordCoverage: Double? = nil,
-                frecencyBoost: Double = 0, final: Double = 0, page: Int? = nil) {
+                frecencyBoost: Double = 0, final: Double = 0, page: Int? = nil, semanticZ: Double? = nil) {
         self.lexicalRank = lexicalRank
         self.lexicalScore = lexicalScore
         self.semanticRank = semanticRank
@@ -114,6 +117,7 @@ public struct ScoreBreakdown: Codable, Sendable, Hashable {
         self.frecencyBoost = frecencyBoost
         self.final = final
         self.page = page
+        self.semanticZ = semanticZ
     }
 }
 

@@ -34,12 +34,14 @@ final class LauncherFieldEditor: NSTextView {
 
     override func keyDown(with event: NSEvent) {
         let composing = hasMarkedText()
-        if !composing, let delta = Self.controlNavigationDelta(for: event) {
+        if let delta = Self.controlNavigationDelta(for: event) {
+            if composing { commitComposition() }
             onControlNavigation?(delta)
             return
         }
-        if !composing, Self.isControlX(event), onControlX?() == true {
-            return
+        if Self.isControlX(event) {
+            if composing { commitComposition() }
+            if onControlX?() == true { return }
         }
         keyDownBeganComposing = composing
         defer { keyDownBeganComposing = false }
@@ -77,6 +79,13 @@ final class LauncherFieldEditor: NSTextView {
         reportInput()
     }
 
+    /// Commits any in-progress IME syllable in place (so shortcuts like ⌘1–9, ⌘Y, ⌃N work without
+    /// waiting for an extra Space/Enter in 2-Set Korean).
+    func commitComposition() {
+        guard hasMarkedText() else { return }
+        unmarkText()
+    }
+
     /// Replace the whole text programmatically (clear on Esc / hide), dropping any composition.
     func replaceAll(with newText: String) {
         if hasMarkedText() {
@@ -84,6 +93,7 @@ final class LauncherFieldEditor: NSTextView {
             unmarkText()
         }
         string = newText
+        setSelectedRange(NSRange(location: (newText as NSString).length, length: 0))
         reportInput()
     }
 

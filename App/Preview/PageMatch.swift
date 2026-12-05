@@ -112,10 +112,10 @@ enum PageMatch {
         return nil
     }
 
-    /// On this Mac: reading an iCloud file whose content is only in the cloud would download it.
+    /// On this Mac: reading an iCloud or File Provider (`SF_DATALESS`) file whose content is only
+    /// in the cloud would download it.
     static func isLocal(_ path: String) -> Bool {
-        let values = try? URL(filePath: path).resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
-        return values?.isUbiquitousItem != true || values?.ubiquitousItemDownloadingStatus == .current
+        FileScanner.isLocal(path)
     }
 
     /// Whitespace runs (line breaks too) as one space; ends kept as they are, but no line breaks.

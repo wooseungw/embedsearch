@@ -4,7 +4,7 @@ import Foundation
 /// resident app pays for its memory only while it is being used. Concurrent users share one load,
 /// and the model is never released while a `use` is running.
 public actor OnDemandModel<Model: Sendable> {
-    public nonisolated let idleTimeout: Duration
+    public private(set) var idleTimeout: Duration
     private let load: @Sendable () async throws -> Model
     private let didUnload: @Sendable () -> Void
 
@@ -22,6 +22,7 @@ public actor OnDemandModel<Model: Sendable> {
     /// Number of completed loads (diagnostics and tests).
     public private(set) var loadCount = 0
     public var isLoaded: Bool { model != nil }
+    public var isLoadedOrLoading: Bool { model != nil || loading != nil }
 
     /// - Parameters:
     ///   - preloaded: an already loaded model; it is released after `idleTimeout` like a loaded one.
@@ -37,14 +38,20 @@ public actor OnDemandModel<Model: Sendable> {
         if preloaded != nil { Task { await self.touch() } }
     }
 
+    deinit {
+        unloadTimer?.cancel()
+    }
+
     /// Runs `body` with the model, loading it first if needed.
     public func use<R: Sendable>(_ body: @Sendable (Model) async throws -> R) async throws -> R {
+        try Task.checkCancellation()
         inFlight += 1
         defer {
             inFlight -= 1
             touch()
         }
         let model = try await loadedModel()
+        try Task.checkCancellation()
         return try await body(model)
     }
 
@@ -111,28 +118,57 @@ public actor OnDemandModel<Model: Sendable> {
         touch()
     }
 
-    /// Marks a use and (re)arms the idle timer while a model is held.
+    /// Updates how long the model stays loaded while idle (e.g. shorter on battery). If the model
+    /// is already idle past the new timeout, it is released right away.
+    public func setIdleTimeout(_ timeout: Duration) {
+        guard timeout != idleTimeout else { return }
+        idleTimeout = timeout
+        guard model != nil, inFlight == 0, loading == nil else { return }
+        timerID += 1
+        unloadTimer?.cancel()
+        unloadTimer = nil
+        armTimer()
+    }
+
+    /// Marks a use and (re)arms the idle timer while a model is held and idle.
     private func touch() {
         lastUse = .now
-        guard model != nil, unloadTimer == nil else { return }
+        guard model != nil, inFlight == 0, loading == nil, unloadTimer == nil else { return }
+        armTimer()
+    }
+
+    private func armTimer() {
+        guard model != nil, inFlight == 0, loading == nil, unloadTimer == nil else { return }
+        let idle = ContinuousClock.now - lastUse
+        if idle >= idleTimeout {
+            release()
+            return
+        }
+        let initialWait = max(idleTimeout - idle, .milliseconds(10))
         timerID += 1
-        unloadTimer = Task { [weak self, idleTimeout, timerID] in
-            var wait = idleTimeout
+        let id = timerID
+        unloadTimer = Task { [weak self] in
+            var wait = initialWait
             while true {
                 try? await Task.sleep(for: wait)
                 guard !Task.isCancelled, let self else { return }
-                guard let remaining = await self.unloadIfIdle(timer: timerID) else { return }
+                guard let remaining = await self.unloadIfIdle(timer: id) else { return }
                 wait = remaining
             }
         }
     }
 
     /// Releases the model if it has been idle for `idleTimeout`; otherwise returns how much longer
-    /// to wait. Nil when this timer is done (released, or superseded).
+    /// to wait. Nil when this timer is done (released, superseded, or suspended while busy).
     private func unloadIfIdle(timer: Int) -> Duration? {
         guard timer == timerID, model != nil else { return nil }
+        if inFlight > 0 || loading != nil {
+            // `use` / `finishLoading` calls `touch()` when idle again to arm a fresh timer.
+            unloadTimer = nil
+            return nil
+        }
         let idle = ContinuousClock.now - lastUse
-        if inFlight > 0 || loading != nil || idle < idleTimeout {
+        if idle < idleTimeout {
             return max(idleTimeout - idle, .milliseconds(10))
         }
         release()
@@ -173,7 +209,12 @@ public struct OnDemandEmbedder: TextEmbedder {
         self.standIn = standIn?.info == info ? standIn : nil
         model = OnDemandModel(idleTimeout: idleTimeout, preloaded: preloaded, load: {
             let loaded = try await load()
-            try OnDemandEmbedderError.check(loaded.info, expected: info)
+            do {
+                try OnDemandEmbedderError.check(loaded.info, expected: info)
+            } catch {
+                didUnload()
+                throw error
+            }
             return loaded
         }, didUnload: didUnload)
     }
@@ -194,8 +235,10 @@ public struct OnDemandEmbedder: TextEmbedder {
 
     public func prepare() async { await model.prepare() }
     public func keepAlive() async { await model.keepAlive() }
+    public func setIdleTimeout(_ timeout: Duration) async { await model.setIdleTimeout(timeout) }
     @discardableResult public func unload() async -> Bool { await model.unload() }
     public var isLoaded: Bool { get async { await model.isLoaded } }
+    public var isLoadedOrLoading: Bool { get async { await model.isLoadedOrLoading } }
     public var loadCount: Int { get async { await model.loadCount } }
 }
 
@@ -211,7 +254,12 @@ public struct OnDemandImageEmbedder: ImageEmbedder {
         self.info = info
         model = OnDemandModel(idleTimeout: idleTimeout, load: {
             let loaded = try await load()
-            try OnDemandEmbedderError.check(loaded.info, expected: info)
+            do {
+                try OnDemandEmbedderError.check(loaded.info, expected: info)
+            } catch {
+                didUnload()
+                throw error
+            }
             return loaded
         }, didUnload: didUnload)
     }
@@ -234,6 +282,7 @@ public struct OnDemandImageEmbedder: ImageEmbedder {
 
     @discardableResult public func unload() async -> Bool { await model.unload() }
     public var isLoaded: Bool { get async { await model.isLoaded } }
+    public var isLoadedOrLoading: Bool { get async { await model.isLoadedOrLoading } }
 }
 
 public enum OnDemandEmbedderError: Error, LocalizedError {

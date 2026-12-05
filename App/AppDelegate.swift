@@ -50,7 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let isNewInstall = !FileManager.default.fileExists(atPath: IndexStore.defaultURL.path(percentEncoded: false))
         let search = AppServices.makeSearchService(arguments: arguments, folders: settings.searchFolders)
         query = QueryController(service: MergedSearchService(base: search, history: clipboard),
-                                clipboardService: ClipboardSearchService(history: clipboard))
+                                clipboardService: ClipboardSearchService(history: clipboard),
+                                debounceProvider: { PowerSource.allowsWorkAhead ? .milliseconds(200) : .milliseconds(350) })
         query.startObservingEngine()
         actions.dryRun = arguments.contains("--dry-run-actions")
         clipboard.setEnabled(settings.clipboardHistoryEnabled)

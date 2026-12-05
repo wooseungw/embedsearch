@@ -29,6 +29,10 @@ public final class MLXImageEmbedder: ImageEmbedder {
 
     /// Uses the Hugging Face cache (downloading only what is missing) or a local directory.
     public static func load(_ configuration: MLXEmbedderConfiguration = .default) async throws -> MLXImageEmbedder {
+        guard [768, 512, 256, 128].contains(configuration.dimensions) else {
+            throw MLXEmbedderError.invalidConfiguration(
+                "dimensions must be 768, 512, 256 or 128 (got \(configuration.dimensions))")
+        }
         if let cacheLimit = configuration.visionCacheLimit { Memory.cacheLimit = cacheLimit }
         let directory: URL
         if configuration.modelID.hasPrefix("/") || configuration.modelID.hasPrefix("~") {

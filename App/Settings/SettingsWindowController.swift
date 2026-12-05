@@ -18,8 +18,7 @@ final class SettingsWindowController {
         let window = self.window ?? makeWindow()
         // The window keeps its frame between shows; bring it to the screen under the mouse (where
         // the panel just was) unless it is already open there.
-        let screen = ActiveScreen.current
-        if !(window.isVisible && window.screen == screen) {
+        if let screen = ActiveScreen.current, !(window.isVisible && window.screen == screen) {
             window.setFrameOrigin(ActiveScreen.origin(for: window.frame.size, on: screen))
         }
         NSApp.activate()

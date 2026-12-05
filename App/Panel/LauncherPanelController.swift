@@ -32,6 +32,8 @@ final class LauncherPanelController: NSObject, NSWindowDelegate {
     private var currentScreen: NSScreen?
     private var transitionGeneration = 0
     private var resizeGeneration = 0
+    /// Cleared once `hide()`'s cleanup runs; if reopened before close finishes, `show()` resets first.
+    private var needsResetOnNextShow = false
     private let logger = Logger(subsystem: "com.seungwoo.embedsearch", category: "panel")
 
     init(query: QueryController, settings: AppSettings, actions: ActionRunner, clipboard: ClipboardHistory? = nil) {
@@ -70,13 +72,20 @@ final class LauncherPanelController: NSObject, NSWindowDelegate {
     func show(initialQuery: String? = nil, mode: QueryController.Mode = .search) {
         // The clipboard mode needs no model.
         if mode == .search { onShow?() }
+        guard let screen = ActiveScreen.current else { return }
         transitionGeneration += 1
         let frontmost = NSWorkspace.shared.frontmostApplication
-        if frontmost?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+        if frontmost?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            // Opened from our own Settings/Onboarding window: closing should stay there, not yank
+            // focus to an unrelated app from an earlier show.
+            previousApp = nil
+        } else {
             previousApp = frontmost
         }
 
-        let screen = ActiveScreen.current
+        if needsResetOnNextShow {
+            resetAfterHide()
+        }
         currentScreen = screen
         model.style = settings.panelStyle
         model.hotKeyHint = settings.hotKey.displayString
@@ -87,6 +96,7 @@ final class LauncherPanelController: NSObject, NSWindowDelegate {
             model.isExpanded = false
         }
         isShown = true
+        panel.ignoresMouseEvents = false
         logger.info("show on \(screen.localizedName, privacy: .public) style \(self.model.style.rawValue, privacy: .public)")
         resizeGeneration += 1
         panel.setFrame(targetFrame(on: screen), display: false)
@@ -94,6 +104,8 @@ final class LauncherPanelController: NSObject, NSWindowDelegate {
         panel.makeKey()
         panel.makeFirstResponder(searchField)
 
+        // Capture any copy made while clipboard polling was in its idle backoff tier.
+        clipboard?.boostPolling()
         if query.mode != mode {
             closePreview()
             fieldEditor.replaceAll(with: "")
@@ -119,25 +131,35 @@ final class LauncherPanelController: NSObject, NSWindowDelegate {
         guard isShown else { return }
         logger.info("hide (restoreFocus: \(restoreFocus))")
         isShown = false
+        needsResetOnNextShow = true
         closePreview()
         noticeGeneration += 1
         model.notice = nil
+        model.commandHeld = false
         transitionGeneration += 1
         let generation = transitionGeneration
+        panel.ignoresMouseEvents = true
         panel.makeFirstResponder(nil)
+        if restoreFocus, let previousApp, !previousApp.isTerminated {
+            previousApp.activate()
+        } else if restoreFocus {
+            panel.resignKey()
+        }
         withAnimation(LauncherView.closeSpring) {
             model.isExpanded = false
         } completion: { [weak self] in
             guard let self, generation == self.transitionGeneration else { return }
             self.panel.orderOut(nil)
-            // Editing already ended (first responder cleared), so the text lives in the field again.
-            self.searchField.stringValue = ""
-            self.query.reset()
-            self.model.commandHeld = false
+            self.resetAfterHide()
         }
-        if restoreFocus, NSApp.isActive, let previousApp, !previousApp.isTerminated {
-            previousApp.activate()
-        }
+    }
+
+    private func resetAfterHide() {
+        needsResetOnNextShow = false
+        // Editing already ended (first responder cleared), so the text lives in the field again.
+        searchField.stringValue = ""
+        query.reset()
+        model.commandHeld = false
     }
 
     // MARK: Geometry
@@ -184,14 +206,18 @@ final class LauncherPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Under the panel's shape, as wide as it, down to the bottom of the visible frame.
+    /// Under the panel's shape, as wide as it, clamped to the bottom of the visible frame so it
+    /// never slides under the Dock on shorter screens.
     private func previewFrame(on screen: NSScreen) -> CGRect {
         let launcher = targetFrame(on: screen)
         // Both styles leave `shadowMargin` of transparent window below the shape.
         let top = launcher.minY + PanelLayout.shadowMargin - 10
-        let height = max(240, top - (screen.visibleFrame.minY + 16))
+        let minY = screen.visibleFrame.minY + 12
+        let available = top - minY
+        let height = available >= 160 ? available : max(120, available)
+        let y = max(minY, top - height)
         let width = model.panelWidth
-        return CGRect(x: launcher.midX - width / 2, y: top - height, width: width, height: height)
+        return CGRect(x: launcher.midX - width / 2, y: y, width: width, height: height)
     }
 
     // MARK: Opening results
@@ -398,7 +424,8 @@ final class LauncherPanelController: NSObject, NSWindowDelegate {
         let digits = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
                       kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
         if let index = digits.firstIndex(of: Int(event.keyCode)) {
-            if !fieldEditor.hasMarkedText() { query.openResult(at: index) }
+            fieldEditor.commitComposition()
+            query.openResult(at: index)
             return true
         }
         switch Int(event.keyCode) {
@@ -406,13 +433,16 @@ final class LauncherPanelController: NSObject, NSWindowDelegate {
             openSettings()
             return true
         case kVK_Return, kVK_ANSI_KeypadEnter:
-            if !fieldEditor.hasMarkedText() { revealSelected() }
+            fieldEditor.commitComposition()
+            revealSelected()
             return true
         case kVK_ANSI_Y:
-            if !fieldEditor.hasMarkedText() { togglePreview() }
+            fieldEditor.commitComposition()
+            togglePreview()
             return true
         case kVK_ANSI_C:
-            return !fieldEditor.hasMarkedText() && copySelectedPath()
+            if fieldEditor.hasMarkedText() { fieldEditor.commitComposition() }
+            return copySelectedPath()
         default:
             return false
         }
