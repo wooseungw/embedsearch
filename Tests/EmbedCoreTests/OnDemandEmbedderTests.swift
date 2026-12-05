@@ -169,9 +169,26 @@ struct OnDemandEmbedderTests {
 
     @Test func differentModelIsRejected() async throws {
         let other = EmbeddingModelInfo(modelID: "fake", revision: "r2", dimensions: 2)
-        let embedder = makeEmbedder(idle: .seconds(60), loadedInfo: other)
+        let unloads = Counter()
+        let embedder = makeEmbedder(idle: .seconds(60), loadedInfo: other, unloads: unloads)
         await #expect(throws: OnDemandEmbedderError.self) { try await embedder.embed([.query("a")]) }
         #expect(await embedder.isLoaded == false)
+        #expect(unloads.count == 1)
+    }
+
+    @Test func cancelledCallerDoesNotRunBodyAfterLoad() async throws {
+        let bodyCalls = Counter()
+        let embedder = makeEmbedder(idle: .seconds(60), loadDelay: .milliseconds(80))
+        let task = Task {
+            try await embedder.model.use { _ in
+                bodyCalls.increment()
+                return 1
+            }
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        task.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await task.value }
+        #expect(bodyCalls.count == 0)
     }
 
     @Test func useIfLoadedNeverLoads() async throws {

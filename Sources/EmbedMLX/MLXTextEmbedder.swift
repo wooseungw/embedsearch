@@ -251,6 +251,7 @@ public final class MLXTextEmbedder: TextEmbedder {
 
     public func embed(_ inputs: [EmbeddingInput]) async throws -> [[Float]] {
         if inputs.isEmpty { return [] }
+        try Task.checkCancellation()
         let tokenized = inputs.map(tokenize)
 
         // Longest first: similar lengths share a batch (little padding) and the largest pass
@@ -259,6 +260,7 @@ public final class MLXTextEmbedder: TextEmbedder {
         var results = [[Float]](repeating: [], count: inputs.count)
         var cursor = 0
         while cursor < order.count {
+            try Task.checkCancellation()
             let longest = tokenized[order[cursor]].count
             let fit = max(1, Self.maxTokensPerPass / longest)
             let end = min(order.count, cursor + min(configuration.batchSize, fit))
@@ -277,6 +279,7 @@ public final class MLXTextEmbedder: TextEmbedder {
 
     /// One padded forward pass. Returns full-size (unit-length) float32 vectors.
     private func forward(_ batch: [[Int]]) async throws -> [[Float]] {
+        try Task.checkCancellation()
         let length = batch.map(\.count).max() ?? 0
         let padded = batch.contains { $0.count != length }
         var ids = [Int32]()

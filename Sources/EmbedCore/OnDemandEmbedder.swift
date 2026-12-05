@@ -22,6 +22,7 @@ public actor OnDemandModel<Model: Sendable> {
     /// Number of completed loads (diagnostics and tests).
     public private(set) var loadCount = 0
     public var isLoaded: Bool { model != nil }
+    public var isLoadedOrLoading: Bool { model != nil || loading != nil }
 
     /// - Parameters:
     ///   - preloaded: an already loaded model; it is released after `idleTimeout` like a loaded one.
@@ -37,14 +38,20 @@ public actor OnDemandModel<Model: Sendable> {
         if preloaded != nil { Task { await self.touch() } }
     }
 
+    deinit {
+        unloadTimer?.cancel()
+    }
+
     /// Runs `body` with the model, loading it first if needed.
     public func use<R: Sendable>(_ body: @Sendable (Model) async throws -> R) async throws -> R {
+        try Task.checkCancellation()
         inFlight += 1
         defer {
             inFlight -= 1
             touch()
         }
         let model = try await loadedModel()
+        try Task.checkCancellation()
         return try await body(model)
     }
 
@@ -111,10 +118,10 @@ public actor OnDemandModel<Model: Sendable> {
         touch()
     }
 
-    /// Marks a use and (re)arms the idle timer while a model is held.
+    /// Marks a use and (re)arms the idle timer while a model is held and idle.
     private func touch() {
         lastUse = .now
-        guard model != nil, unloadTimer == nil else { return }
+        guard model != nil, inFlight == 0, loading == nil, unloadTimer == nil else { return }
         timerID += 1
         unloadTimer = Task { [weak self, idleTimeout, timerID] in
             var wait = idleTimeout
@@ -128,11 +135,16 @@ public actor OnDemandModel<Model: Sendable> {
     }
 
     /// Releases the model if it has been idle for `idleTimeout`; otherwise returns how much longer
-    /// to wait. Nil when this timer is done (released, or superseded).
+    /// to wait. Nil when this timer is done (released, superseded, or suspended while busy).
     private func unloadIfIdle(timer: Int) -> Duration? {
         guard timer == timerID, model != nil else { return nil }
+        if inFlight > 0 || loading != nil {
+            // `use` / `finishLoading` calls `touch()` when idle again to arm a fresh timer.
+            unloadTimer = nil
+            return nil
+        }
         let idle = ContinuousClock.now - lastUse
-        if inFlight > 0 || loading != nil || idle < idleTimeout {
+        if idle < idleTimeout {
             return max(idleTimeout - idle, .milliseconds(10))
         }
         release()
@@ -173,7 +185,12 @@ public struct OnDemandEmbedder: TextEmbedder {
         self.standIn = standIn?.info == info ? standIn : nil
         model = OnDemandModel(idleTimeout: idleTimeout, preloaded: preloaded, load: {
             let loaded = try await load()
-            try OnDemandEmbedderError.check(loaded.info, expected: info)
+            do {
+                try OnDemandEmbedderError.check(loaded.info, expected: info)
+            } catch {
+                didUnload()
+                throw error
+            }
             return loaded
         }, didUnload: didUnload)
     }
@@ -196,6 +213,7 @@ public struct OnDemandEmbedder: TextEmbedder {
     public func keepAlive() async { await model.keepAlive() }
     @discardableResult public func unload() async -> Bool { await model.unload() }
     public var isLoaded: Bool { get async { await model.isLoaded } }
+    public var isLoadedOrLoading: Bool { get async { await model.isLoadedOrLoading } }
     public var loadCount: Int { get async { await model.loadCount } }
 }
 
@@ -211,7 +229,12 @@ public struct OnDemandImageEmbedder: ImageEmbedder {
         self.info = info
         model = OnDemandModel(idleTimeout: idleTimeout, load: {
             let loaded = try await load()
-            try OnDemandEmbedderError.check(loaded.info, expected: info)
+            do {
+                try OnDemandEmbedderError.check(loaded.info, expected: info)
+            } catch {
+                didUnload()
+                throw error
+            }
             return loaded
         }, didUnload: didUnload)
     }
@@ -234,6 +257,7 @@ public struct OnDemandImageEmbedder: ImageEmbedder {
 
     @discardableResult public func unload() async -> Bool { await model.unload() }
     public var isLoaded: Bool { get async { await model.isLoaded } }
+    public var isLoadedOrLoading: Bool { get async { await model.isLoadedOrLoading } }
 }
 
 public enum OnDemandEmbedderError: Error, LocalizedError {
