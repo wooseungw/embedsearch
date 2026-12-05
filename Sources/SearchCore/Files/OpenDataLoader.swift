@@ -51,8 +51,9 @@ public struct OpenDataLoader: Sendable {
         for batch in Self.batches(paths, size: max(1, filesPerRun)) {
             var pending = batch[...]
             while !pending.isEmpty {
-                let results = run(Array(pending))
+                let (results, launched) = run(Array(pending))
                 out.merge(results) { first, _ in first }
+                guard launched else { break }
                 // Drop everything up to the first file without output (its cause), keep the rest.
                 guard let culprit = pending.firstIndex(where: { results[$0] == nil }) else { break }
                 pending = pending[(culprit + 1)...].filter { results[$0] == nil }[...]
@@ -83,13 +84,13 @@ public struct OpenDataLoader: Sendable {
         return out
     }
 
-    private func run(_ paths: [String]) -> [String: PDFStructure] {
+    private func run(_ paths: [String]) -> (results: [String: PDFStructure], launched: Bool) {
         let outputDir = FileManager.default.temporaryDirectory.appending(path: "embedsearch-odl-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: outputDir) }
         do {
             try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
         } catch {
-            return [:]
+            return ([:], false)
         }
         let process = Process()
         process.executableURL = java
@@ -104,10 +105,13 @@ public struct OpenDataLoader: Sendable {
         process.standardError = FileHandle.nullDevice
         let done = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in done.signal() }
-        guard (try? process.run()) != nil else { return [:] }
+        guard (try? process.run()) != nil else { return ([:], false) }
         if done.wait(timeout: .now() + timeoutSeconds + secondsPerFile * Double(paths.count)) == .timedOut {
             process.terminate()
-            _ = done.wait(timeout: .now() + 5)
+            if done.wait(timeout: .now() + 5) == .timedOut, process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 2)
+            }
         }
         // Whatever was written is usable, even when the run failed later on.
         var out: [String: PDFStructure] = [:]
@@ -117,6 +121,6 @@ public struct OpenDataLoader: Sendable {
                   let structure = try? PDFStructure.openDataLoaderJSON(data) else { continue }
             out[path] = structure
         }
-        return out
+        return (out, true)
     }
 }

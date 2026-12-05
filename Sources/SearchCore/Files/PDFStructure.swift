@@ -157,7 +157,7 @@ public struct PDFStructure: Sendable {
                     paragraph += paragraph.isEmpty ? line : " " + line
                 }
             }
-            let words: [Substring] = paragraph.split(separator: " ").filter { $0.count <= 60 }
+            let words: [Substring] = paragraph.split(whereSeparator: \.isWhitespace).filter { $0.count <= 60 }
             let text: String = words.joined(separator: " ")
             // A page number or a stray mark is not text; a short line is.
             if text.count < 10 {
@@ -215,7 +215,8 @@ public enum PDFChunker {
         var current = ""
         var currentPage = 1
         func flush() {
-            if current.count >= 20 { out.append(Chunk(text: current, page: currentPage, isCard: false)) }
+            let minLength = out.isEmpty ? 10 : 20
+            if current.count >= minLength { out.append(Chunk(text: current, page: currentPage, isCard: false)) }
             current = ""
         }
         for block in structure.blocks {

@@ -86,12 +86,12 @@ public struct FileContentExtractor: Sendable {
         return extractPDF(url, structure: structure)
     }
 
-    /// Missing, unreadable, or an iCloud placeholder whose content is not on this Mac (reading it
-    /// would download it).
+    /// Missing, unreadable, or a cloud placeholder (iCloud or File Provider `SF_DATALESS`) whose
+    /// content is not on this Mac (reading it would download it).
     static func isUnavailable(_ url: URL) -> Bool {
-        guard FileManager.default.isReadableFile(atPath: url.path(percentEncoded: false)) else { return true }
-        let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
-        return values?.isUbiquitousItem == true && values?.ubiquitousItemDownloadingStatus != .current
+        let path = url.path(percentEncoded: false)
+        guard FileManager.default.isReadableFile(atPath: path) else { return true }
+        return !FileScanner.isLocal(path)
     }
 
     private func extractImage(_ url: URL) -> FileContent {
@@ -126,12 +126,16 @@ public struct FileContentExtractor: Sendable {
         // Scanned or picture-only pages: their text by recognition; a PDF without any text also
         // its first page as an image.
         if !structure.pagesWithoutText.isEmpty, let document = CGPDFDocument(url as CFURL) {
+            var renderedFirst: CGImage?
             if chunks.isEmpty, let first = Self.renderPage(document, number: 1, maxPixels: maxImagePixels) {
+                renderedFirst = first
                 content.images.append(.init(kind: .pageImage, image: first, page: 1))
             }
             if recognizeText {
                 for number in structure.pagesWithoutText.prefix(maxOCRPages) {
-                    guard let page = Self.renderPage(document, number: number, maxPixels: maxImagePixels) else { continue }
+                    let page = (number == 1 ? renderedFirst : nil)
+                        ?? Self.renderPage(document, number: number, maxPixels: maxImagePixels)
+                    guard let page else { continue }
                     content.texts += ocrChunks(page, page: number)
                 }
             }
@@ -143,19 +147,19 @@ public struct FileContentExtractor: Sendable {
     private func ocrChunks(_ image: CGImage, page: Int?) -> [FileContent.Text] {
         let text = Self.recognizeText(image)
         guard text.count >= 10 else { return [] }
-        return Self.chunks(text, size: chunkCharacters).prefix(2).map { .init(kind: .ocr, text: $0, page: page) }
+        return Self.chunks(text, size: chunkCharacters, minLength: 10).prefix(2).map { .init(kind: .ocr, text: $0, page: page) }
     }
 
     // MARK: Helpers
 
     /// Whitespace-collapsed text in pieces of at most `size` characters, split between words (a
-    /// longer word is cut). Pieces under 20 characters are dropped.
-    static func chunks(_ text: String, size: Int) -> [String] {
+    /// longer word is cut). Pieces under `minLength` characters are dropped.
+    static func chunks(_ text: String, size: Int, minLength: Int = 20) -> [String] {
         var out: [String] = []
         var current = ""
         var length = 0
         func flush() {
-            if length >= 20 { out.append(current) }
+            if length >= minLength { out.append(current) }
             current = ""
             length = 0
         }
@@ -201,19 +205,36 @@ public struct FileContentExtractor: Sendable {
         return renderPage(document, number: 1, maxPixels: maxPixels)
     }
 
-    /// Page `number` (1-based) on white, at most `maxPixels` on the long side.
+    /// Page `number` (1-based) on white, oriented by `/Rotate`, at most `maxPixels` on the long side.
     static func renderPage(_ document: CGPDFDocument, number: Int, maxPixels: Int) -> CGImage? {
         guard let page = document.page(at: number) else { return nil }
         let box = page.getBoxRect(.cropBox)
         guard box.width > 0, box.height > 0 else { return nil }
-        let scale = CGFloat(maxPixels) / max(box.width, box.height)
-        let width = Int((box.width * scale).rounded()), height = Int((box.height * scale).rounded())
+        let rotation = ((Int(page.rotationAngle) % 360) + 360) % 360
+        let swapped = rotation == 90 || rotation == 270
+        let pageSize = swapped ? CGSize(width: box.height, height: box.width) : box.size
+        let scale = CGFloat(maxPixels) / max(pageSize.width, pageSize.height)
+        let width = max(1, Int((pageSize.width * scale).rounded()))
+        let height = max(1, Int((pageSize.height * scale).rounded()))
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         context.scaleBy(x: scale, y: scale)
+        switch rotation {
+        case 90:
+            context.translateBy(x: 0, y: box.width)
+            context.rotate(by: -.pi / 2)
+        case 180:
+            context.translateBy(x: box.width, y: box.height)
+            context.rotate(by: .pi)
+        case 270:
+            context.translateBy(x: box.height, y: 0)
+            context.rotate(by: .pi / 2)
+        default:
+            break
+        }
         context.translateBy(x: -box.minX, y: -box.minY)
         context.drawPDFPage(page)
         return context.makeImage()

@@ -55,11 +55,12 @@ public struct LexicalIndex: Sendable {
         itemTerms.reserveCapacity(items.count * 8)
         var seen = Set<Int32>()
         for item in items {
-            let t = intern(item.title) ?? intern(item.id)!
-            isTitle[Int(t)] = true
             seen.removeAll(keepingCapacity: true)
-            seen.insert(t)
-            itemTerms.append(t)
+            if let t = intern(item.title) ?? intern(item.id) {
+                isTitle[Int(t)] = true
+                seen.insert(t)
+                itemTerms.append(t)
+            }
             for k in item.keywords {
                 guard let id = intern(k), seen.insert(id).inserted else { continue }
                 itemTerms.append(id)

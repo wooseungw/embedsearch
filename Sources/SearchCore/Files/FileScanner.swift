@@ -42,6 +42,7 @@ public struct FileScanner: Sendable {
                 continue
             }
             let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+            let keySet = Set(keys)
             // The enumerator reports real paths (e.g. /private/var for /var); files are listed under
             // the folder as given, so they match it.
             let given = Self.directoryPrefix(folder)
@@ -63,7 +64,7 @@ public struct FileScanner: Sendable {
             var count = 0
             for case var url as URL in walker {
                 guard Self.isIndexable(url),
-                      let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true
+                      let values = try? url.resourceValues(forKeys: keySet), values.isRegularFile == true
                 else { continue }
                 let path = url.path(percentEncoded: false)
                 if real != given, path.hasPrefix(real) { url = URL(filePath: given + path.dropFirst(real.count)) }
@@ -84,6 +85,17 @@ public struct FileScanner: Sendable {
 
     public static func isImage(path: String) -> Bool {
         imageExtensions.contains((path as NSString).pathExtension.lowercased())
+    }
+
+    /// True when the file's data is held only in a cloud provider (File Provider `SF_DATALESS` or
+    /// iCloud Drive not downloaded): reading its bytes would trigger a cloud download.
+    public static func isLocal(_ path: String) -> Bool {
+        var st = stat()
+        if stat(path, &st) == 0, (st.st_flags & UInt32(SF_DATALESS)) != 0 {
+            return false
+        }
+        let values = try? URL(filePath: path).resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+        return values?.isUbiquitousItem != true || values?.ubiquitousItemDownloadingStatus == .current
     }
 
     /// The `.file` item for `url`. File names are often stored decomposed (NFD), so display and
